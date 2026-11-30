@@ -3,7 +3,7 @@
 
 // ==== Import Definition ====
 
-use adaptif_gatotkaca_utils::treiber_channel::GkTreiberChannel;
+use adaptif_gatotkaca_utils::treiber_channel::{GK_GROW_NODES, GK_SLAB_NODES, GkTreiberChannel, GkTreiberChannelConfig};
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -47,25 +47,31 @@ enum Ending {
     JobsOutliveBoth,
 }
 
+/// The slab, the chunks and a workload that outgrows the slab: full ones, or small ones under Miri.
+const SLAB: usize = if cfg!(miri) { 16 } else { GK_SLAB_NODES };
+const GROW: usize = if cfg!(miri) { 16 } else { GK_GROW_NODES };
+const PER_SENDER: u64 = if cfg!(miri) { 60 } else { 6_000 };
+
 fn round(ending: Ending) {
-    let channel = GkTreiberChannel::<[u64; 4]>::new();
+    let config = GkTreiberChannelConfig::DEFAULT.with_slab_nodes(SLAB).with_grow_nodes(GROW);
+    let channel = GkTreiberChannel::<[u64; 4]>::with_config(config).unwrap();
     let mut receiver = channel.receiver().unwrap();
     let handles: Vec<_> = (0..4u64)
         .map(|id| {
             let mut sender = channel.sender().unwrap();
             thread::spawn(move || {
                 // More than the slab, so heap nodes exist too.
-                for i in 0..6_000u64 {
+                for i in 0..PER_SENDER {
                     sender.send([id, i, 0, 0]).unwrap();
                 }
             })
         })
         .collect();
     let mut held = Vec::new();
-    for i in 0..12_000 {
+    for i in 0..2 * PER_SENDER {
         let job = receiver.recv().unwrap();
         // BRANCH: keep a few jobs to return after the endpoints are gone
-        if i % 100 == 0 {
+        if i % (PER_SENDER / 60) == 0 {
             held.push(job);
         }
     }

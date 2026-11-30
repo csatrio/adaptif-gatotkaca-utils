@@ -16,13 +16,29 @@ use std::{
 
 // ==== Helpers ====
 
-/// Runs `f` on a thread and fails the test if it takes longer than `seconds` (every test that waits has a bound).
+/// Runs `f` on a thread. Fails the test if it takes longer than `seconds` (at most [`LIMIT`]), and passes on its panic,
+/// so a failed assertion and a hang look different.
+#[track_caller]
 fn within<R: Send + 'static>(seconds: u64, f: impl FnOnce() -> R + Send + 'static) -> R {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let thread = thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(seconds)).expect("test timed out")
+    let limit = if cfg!(miri) { LIMIT } else { seconds.min(LIMIT) };
+    match rx.recv_timeout(Duration::from_secs(limit)) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(thread.join().unwrap_err()),
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("HANG: not finished after {limit} s"),
+    }
+}
+
+/// The longest wait, in seconds. Miri's clock counts interpreted steps, not real time, so there the real limit has to
+/// come from whatever runs the test.
+const LIMIT: u64 = if cfg!(miri) { 40 } else { 25 };
+
+/// A workload: `full`, or `small` under Miri.
+const fn load(full: u64, small: u64) -> u64 {
+    if cfg!(miri) { small } else { full }
 }
 
 /// A payload that counts its drops.
@@ -59,8 +75,8 @@ fn fifo_single_producer_beyond_the_slab() {
 #[test]
 fn many_producers_keep_per_producer_order() {
     within(60, || {
-        const PRODUCERS: usize = 8;
-        const PER_PRODUCER: u64 = 20_000;
+        const PRODUCERS: usize = load(8, 3) as usize;
+        const PER_PRODUCER: u64 = load(20_000, 100);
         let channel = GkTreiberChannel::<(usize, u64)>::new();
         let mut receiver = channel.receiver().unwrap();
         let handles: Vec<_> = (0..PRODUCERS)
@@ -102,7 +118,7 @@ fn warm_sender_reuses_its_slab() {
         let channel = GkTreiberChannel::<u64>::new();
         let mut sender = channel.sender().unwrap();
         let mut receiver = channel.receiver().unwrap();
-        for i in 0..100_000u64 {
+        for i in 0..load(100_000, 300) {
             sender.send(i).unwrap();
             assert_eq!(receiver.recv().unwrap(), i);
         }
@@ -114,15 +130,18 @@ fn warm_sender_reuses_its_slab() {
 #[test]
 fn unbounded_grows_by_chunks_and_shrink_frees_them() {
     within(30, || {
-        let channel = GkTreiberChannel::<u64>::new();
+        // Smaller blocks under Miri: the same three chunks, with far fewer sends.
+        let (slab, grow) = (load(GK_SLAB_NODES as u64, 64) as usize, load(GK_GROW_NODES as u64, 64) as usize);
+        let config = GkTreiberChannelConfig::DEFAULT.with_slab_nodes(slab).with_grow_nodes(grow);
+        let channel = GkTreiberChannel::<u64>::with_config(config).unwrap();
         let mut sender = channel.sender().unwrap();
         let mut receiver = channel.receiver().unwrap();
-        let burst = GK_SLAB_NODES + GK_GROW_NODES * 2 + 500;
+        let burst = slab + grow * 2 + grow / 8;
         for i in 0..burst as u64 {
             sender.send(i).unwrap();
         }
         // BRANCH: the burst outgrew the slab by three chunks, allocated whole
-        assert_eq!(sender.allocated(), GK_SLAB_NODES + GK_GROW_NODES * 3);
+        assert_eq!(sender.allocated(), slab + grow * 3);
         // Nothing is home yet: shrink frees nothing.
         assert_eq!(sender.shrink(), 0);
         for i in 0..burst as u64 {
@@ -130,10 +149,10 @@ fn unbounded_grows_by_chunks_and_shrink_frees_them() {
         }
         // The capacity stays (no churn) until shrink frees the chunks, now all at home.
         sender.send(0).unwrap();
-        assert_eq!(sender.allocated(), GK_SLAB_NODES + GK_GROW_NODES * 3);
+        assert_eq!(sender.allocated(), slab + grow * 3);
         assert_eq!(receiver.recv().unwrap(), 0);
-        assert_eq!(sender.shrink(), GK_GROW_NODES * 3);
-        assert_eq!(sender.allocated(), GK_SLAB_NODES);
+        assert_eq!(sender.shrink(), grow * 3);
+        assert_eq!(sender.allocated(), slab);
         // The slab still serves sends.
         for i in 0..100 {
             sender.send(i).unwrap();
@@ -216,12 +235,14 @@ fn one_wakeup_serves_many_senders() {
         });
         // BRANCH: the consumer parks, then eight producers send at once: all jobs arrive, none lost to the single claim
         thread::sleep(Duration::from_millis(100));
-        let handles: Vec<_> =
-            senders.into_iter().map(|mut sender| thread::spawn(move || (0..1_000).for_each(|i| sender.send(i).unwrap()))).collect();
+        let handles: Vec<_> = senders
+            .into_iter()
+            .map(|mut sender| thread::spawn(move || (0..load(1_000, 20)).for_each(|i| sender.send(i).unwrap())))
+            .collect();
         for handle in handles {
             handle.join().unwrap();
         }
-        assert_eq!(consumer.join().unwrap(), 8_000);
+        assert_eq!(consumer.join().unwrap(), 8 * load(1_000, 20));
     });
 }
 
@@ -252,7 +273,7 @@ fn bounded_channel_reports_full_and_never_allocates() {
 #[test]
 fn bounded_send_waits_for_the_receiver() {
     within(60, || {
-        const TOTAL: u64 = 200_000;
+        const TOTAL: u64 = load(200_000, 5_000);
         let channel = GkTreiberChannel::<u64>::new_bounded();
         let mut sender = channel.sender().unwrap();
         let mut receiver = channel.receiver().unwrap();
@@ -382,7 +403,7 @@ fn every_payload_is_dropped_exactly_once() {
                 let mut sender = channel.sender().unwrap();
                 let (drops, sent) = (drops.clone(), sent.clone());
                 thread::spawn(move || {
-                    for _ in 0..5_000 {
+                    for _ in 0..load(5_000, 100) {
                         sender.send(Tracked(drops.clone())).unwrap();
                         sent.fetch_add(1, Ordering::SeqCst);
                     }
@@ -391,7 +412,7 @@ fn every_payload_is_dropped_exactly_once() {
             .collect();
         // BRANCH: take only part of the jobs, then drop the receiver with the rest still queued or in the chain
         let mut held = Vec::new();
-        for _ in 0..3_000 {
+        for _ in 0..load(3_000, 60) {
             held.push(receiver.recv().unwrap());
         }
         for handle in handles {
@@ -401,7 +422,7 @@ fn every_payload_is_dropped_exactly_once() {
         // Jobs held across the receiver's drop go home to channels whose senders are gone.
         drop(held);
         assert_eq!(drops.load(Ordering::SeqCst), sent.load(Ordering::SeqCst));
-        assert_eq!(sent.load(Ordering::SeqCst), 20_000);
+        assert_eq!(sent.load(Ordering::SeqCst) as u64, 4 * load(5_000, 100));
     });
 }
 
@@ -414,7 +435,7 @@ fn producer_thread_may_exit_with_jobs_in_flight() {
             .map(|id| {
                 let mut sender = channel.sender().unwrap();
                 thread::spawn(move || {
-                    for i in 0..10_000u64 {
+                    for i in 0..load(10_000, 100) {
                         sender.send(id * 1_000_000 + i).unwrap();
                     }
                 })
@@ -433,7 +454,7 @@ fn producer_thread_may_exit_with_jobs_in_flight() {
                 held.push(job);
             }
         }
-        assert_eq!(count, 40_000);
+        assert_eq!(count, 4 * load(10_000, 100));
         drop(receiver);
         drop(held);
     });
@@ -522,8 +543,7 @@ fn returns_are_flushed_when_the_receiver_runs_dry() {
         let channel = GkTreiberChannel::<u64>::with_config(config).unwrap();
         let mut sender = channel.sender().unwrap();
         let mut receiver = channel.receiver().unwrap();
-        // Miri's clock counts interpreted steps: 1 000 rounds overrun the bound there.
-        let rounds = if cfg!(miri) { 40 } else { 1_000u64 };
+        let rounds = load(1_000, 40);
         for round in 0..rounds {
             // BRANCH: fill the bound, then drain it; a batch larger than the bound must still come home
             for i in 0..4 {
@@ -536,7 +556,6 @@ fn returns_are_flushed_when_the_receiver_runs_dry() {
     });
 }
 
-/// Small enough for Miri: `cargo +nightly miri test --test treiber_channel small_`.
 #[test]
 fn small_channel_many_producers_and_endings() {
     let config = GkTreiberChannelConfig::DEFAULT.with_slab_nodes(4).with_grow_nodes(3).with_return_batch(3).with_spin_polls(2);
@@ -648,19 +667,19 @@ fn exactly_once_with_churn(config: GkTreiberChannelConfig, producers: u64, per: 
 
 #[test]
 fn lifo_delivers_every_job_exactly_once() {
-    within(60, || exactly_once_with_churn(lifo().with_slab_nodes(64).with_grow_nodes(64), 4, 40_000));
+    within(60, || exactly_once_with_churn(lifo().with_slab_nodes(64).with_grow_nodes(64), 4, load(40_000, 80)));
 }
 
 #[test]
 fn fifo_delivers_every_job_exactly_once_with_churn() {
-    within(60, || exactly_once_with_churn(GkTreiberChannelConfig::DEFAULT.with_slab_nodes(64).with_grow_nodes(64), 4, 40_000));
+    within(60, || exactly_once_with_churn(GkTreiberChannelConfig::DEFAULT.with_slab_nodes(64).with_grow_nodes(64), 4, load(40_000, 80)));
 }
 
 #[test]
 fn many_senders_each_get_a_turn() {
     within(60, || {
-        exactly_once_with_churn(lifo().with_slab_nodes(16).with_grow_nodes(16), 40, 2_000);
-        exactly_once_with_churn(GkTreiberChannelConfig::DEFAULT.with_slab_nodes(16).with_grow_nodes(16), 40, 2_000);
+        exactly_once_with_churn(lifo().with_slab_nodes(16).with_grow_nodes(16), load(40, 5), load(2_000, 40));
+        exactly_once_with_churn(GkTreiberChannelConfig::DEFAULT.with_slab_nodes(16).with_grow_nodes(16), load(40, 5), load(2_000, 40));
     });
 }
 
@@ -706,7 +725,7 @@ fn lifo_single_producer_drops_every_payload_once() {
     });
 }
 
-/// Small enough for Miri: lifo with senders coming and going, and both endings.
+/// Small: lifo with senders coming and going, and both endings.
 #[test]
 fn small_lifo_channel_with_churn() {
     let config = lifo().with_slab_nodes(4).with_grow_nodes(3).with_return_batch(3).with_spin_polls(2);
@@ -782,7 +801,7 @@ fn parked_markers_wake_the_receiver_whichever_sender_sends() {
                 ack_tx.send(value).unwrap();
             }
         });
-        let rounds = if cfg!(miri) { 8 } else { 100 };
+        let rounds = load(100, 8);
         for round in 0..rounds {
             // BRANCH: let the receiver spin out and park before the next send
             thread::sleep(Duration::from_millis(1));
@@ -821,7 +840,7 @@ fn frequent_parking_loses_no_job() {
         for config in [GkTreiberChannelConfig::DEFAULT, lifo(), GkTreiberChannelConfig::DEFAULT.with_spin_polls(0)] {
             let channel = GkTreiberChannel::<u64>::with_config(config).unwrap();
             let mut receiver = channel.receiver().unwrap();
-            let (producers, per) = if cfg!(miri) { (2u64, 20u64) } else { (3, 3_000) };
+            let (producers, per) = (load(3, 2), load(3_000, 20));
             let (done_tx, done_rx) = mpsc::channel::<()>();
             let done_rx = Arc::new(std::sync::Mutex::new(done_rx));
             let handles: Vec<_> = (0..producers)

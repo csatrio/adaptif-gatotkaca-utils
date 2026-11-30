@@ -1,16 +1,21 @@
 //! Loom model of how a `GkTreiberChannel` receiver sleeps: parked markers in the outbox heads (see "Waking the
-//! receiver" in `treiber_channel`'s module docs). The channel itself uses `std` atomics, so this is a model of its
-//! protocol, with the same orderings, not the channel code:
+//! receiver" in `treiber_channel`'s module docs). This is a **copy** of the protocol of the blocking receive, with the
+//! same steps and orderings, not the channel code. It is here for its faulty variant, which shows that loom finds a lost
+//! wake-up when the `SeqCst` fence of the waking push is weaker. `tests/loom_channel.rs` runs the parts of this
+//! scenario, and all the others, on the real code. This copy covers:
 //!
 //! - send: write the payload, push with a `Release` compare-and-swap; only a push that replaced the marker runs a
-//!   `SeqCst` fence and, if the waiter is published, claims it (compare-and-swap), unparks the receiver and hands the
-//!   waker back;
+//!   `SeqCst` fence and, if the hook is published, claims it (compare-and-swap), unparks the receiver and gives the hook
+//!   back (`GkWakeSlot::wake`, the hook's half);
 //! - receiver: polls every known outbox (a non-empty one is taken with an `Acquire` swap; a marker stays); to sleep it
-//!   takes its waker back, prepares it, publishes it, runs a `SeqCst` fence, absorbs new senders and marks every empty
-//!   outbox parked, skipping those still parked from an earlier sleep; then parks and retracts the waker;
+//!   takes its hook, if it is home (if not, it yields and looks for jobs again), prepares it, publishes it, runs a
+//!   `SeqCst` fence (`announce_hook`), absorbs new senders and marks every empty outbox parked, skipping those still
+//!   parked from an earlier sleep (`mark_parked`); then parks and retracts the hook;
 //! - a sender registered later (its outbox starts parked) is only seen through the registry.
 //!
-//! A lost wake-up leaves the receiver parked forever, which loom reports as a deadlock. Payloads and the waker are in
+//! It does not cover `poll_recv` and its task cells, panics, the disconnect, or closing the channel.
+//!
+//! A lost wake-up leaves the receiver parked forever, which loom reports as a deadlock. Payloads and the hook are in
 //! `loom::cell::UnsafeCell`s, so a missing happens-before is reported as a data race.
 //!
 //! ```sh
@@ -34,11 +39,11 @@ struct Shared {
     /// The late sender's registration (the registry stack in the channel).
     registered: AtomicBool,
     payloads: [[UnsafeCell<u64>; EARLY_JOBS]; 2],
-    /// 1 while the receiver's waker is published.
-    waiter: AtomicUsize,
-    /// 1 while the waker is home, ready for the receiver's next sleep.
-    spare: AtomicUsize,
-    waker: UnsafeCell<Option<Thread>>,
+    /// 1 while the hook is published.
+    sleeper: AtomicUsize,
+    /// The hook is home, ready for the receiver's next sleep.
+    hook_home: AtomicBool,
+    hook: UnsafeCell<Option<Thread>>,
 }
 
 impl Shared {
@@ -48,9 +53,9 @@ impl Shared {
             outboxes: [AtomicUsize::new(PARKED), AtomicUsize::new(PARKED)],
             registered: AtomicBool::new(false),
             payloads: [cells(), cells()],
-            waiter: AtomicUsize::new(0),
-            spare: AtomicUsize::new(1),
-            waker: UnsafeCell::new(None),
+            sleeper: AtomicUsize::new(0),
+            hook_home: AtomicBool::new(true),
+            hook: UnsafeCell::new(None),
         }
     }
 
@@ -67,12 +72,13 @@ impl Shared {
             }
         }
         if head == PARKED {
-            // `GkShared::wake_parked`
+            // `GkWakeSlot::wake`
             fence(if seqcst_fence { Ordering::SeqCst } else { Ordering::Acquire });
-            if self.waiter.load(Ordering::Relaxed) == 1 && self.waiter.compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            if self.sleeper.load(Ordering::Relaxed) == 1
+                && self.sleeper.compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed).is_ok()
             {
-                self.waker.with(|w| unsafe { (*w).as_ref().unwrap().unpark() });
-                self.spare.store(1, Ordering::Release);
+                self.hook.with(|w| unsafe { (*w).as_ref().unwrap().unpark() });
+                self.hook_home.store(true, Ordering::Release);
             }
         }
     }
@@ -140,31 +146,21 @@ impl Receiver {
             if got == total {
                 return;
             }
-            // `announce`: take the waker back; the producer that last woke us may still hold it.
-            let mut home = false;
-            while !home {
-                home = self.shared.spare.swap(0, Ordering::Acquire) == 1;
-                if !home {
-                    let more = self.poll();
-                    if more != 0 {
-                        got += more;
-                        break;
-                    }
-                    thread::yield_now();
-                }
-            }
-            if !home {
+            // `announce_hook`: the producer that last woke us may still be inside `unpark`.
+            if !self.shared.hook_home.load(Ordering::Acquire) {
+                thread::yield_now();
                 continue;
             }
-            self.shared.waker.with_mut(|w| unsafe { *w = Some(me.clone()) });
-            self.shared.waiter.store(1, Ordering::SeqCst);
+            self.shared.hook_home.store(false, Ordering::Relaxed);
+            self.shared.hook.with_mut(|w| unsafe { *w = Some(me.clone()) });
+            self.shared.sleeper.store(1, Ordering::Release);
             fence(Ordering::SeqCst);
             if !self.mark_parked() {
                 thread::park();
             }
             // `retract`
-            if self.shared.waiter.swap(0, Ordering::Acquire) == 1 {
-                self.shared.spare.store(1, Ordering::Release);
+            if self.shared.sleeper.swap(0, Ordering::Acquire) == 1 {
+                self.shared.hook_home.store(true, Ordering::Release);
             }
         }
     }
@@ -214,7 +210,7 @@ fn parked_outboxes_lose_no_wakeup() {
 }
 
 /// With only an `Acquire` fence on the waking push, the receiver can skip an outbox it believes still parked while
-/// the push that replaced the marker misses the waiter: a lost wake-up. Loom must find it, which shows the model above
+/// the push that replaced the marker misses the hook: a lost wake-up. Loom must find it, which shows the model above
 /// can fail. A loom deadlock aborts the process while unwinding, so the faulty model runs in a child process.
 #[test]
 fn acquire_fence_on_the_waking_push_loses_a_wakeup() {

@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.17.1
+
+- `GkReceiver::poll_recv` (and `recv_async`) no longer waits for another thread. A sender that wakes the receiver holds
+  its one waker while it runs `GkWaker::unpark` (an executor's `wake()`). Until then, the next poll of an empty channel
+  waited for the sender to give the waker back: for as long as `unpark` took, or, if `unpark` panicked, until another
+  job arrived. Now the poll publishes a clone of the task's own `Waker`, in a task cell, and the sender that claims it
+  wakes that task directly. A sender swaps the cell it claims for its own in one compare-and-swap, so the receiver
+  always has a cell for its next sleep. While an `unpark` is still running, a custom `GkAsyncWaker` is therefore
+  bypassed: neither its `register` nor its `unpark` is called for that sleep.
+- An `unpark` that panics gives the waker back, so later polls, blocking receives and sends work. The panic still goes
+  to the send (whose value was sent) or the sender's drop. `prepare`, `park` and `register` may panic too.
+- `recv_timeout` keeps its deadline, and `recv` and `recv_timeout` see the disconnect, while a sender is still inside
+  `unpark`; before, they only looked for jobs. Until it returns they can't sleep, as before.
+- No value is stranded when the receiver is dropped. A send that overlapped the drop could return `Ok` with its value
+  left in the outbox until its `GkSender` was dropped. Now the drop puts a closed marker in the registry and in every
+  outbox, with the swap that takes what they hold, so a send or a new sender is either before it and handled by the
+  drop, or refused (`Closed` with the value, or `CLOSED`). A send that returned `Ok` has its value received or dropped
+  once it and the receiver's drop have both returned, even while its sender lives.
+- A sender that is dropped while the receiver is being dropped no longer takes its own outbox. Nothing ordered its look
+  at the outbox after the receiver's last change to it. The memory model allowed it to see an old job there, take the
+  parked marker instead, and use that as a node (undefined behaviour). Loom found this; it has not been seen on real
+  hardware. Now only the receiver's side takes jobs.
+- A sender that woke a task through its task cell used the pointer it had loaded before it claimed the cell. In between,
+  that cell could be freed with another sender and a new one allocated at the same address. The claim, which compares
+  addresses, then succeeded, and the sender used a pointer to freed memory (undefined behaviour). It now uses the
+  pointer the claim returns. A review found this before the release, and Miri reproduces it when it is told to reuse
+  freed addresses; it has not been seen on real hardware. `just miri` runs that interleaving.
+- A new sender could leave a pointer to freed memory in the receiver's list of senders. It links itself to the newest
+  registered sender before the compare-and-swap that registers it. In between, that sender could be retired and freed,
+  and another one allocated at the same address and registered. The compare-and-swap then succeeded, and the receiver
+  followed the old pointer (undefined behaviour). The receiver now makes each of these links again from its address
+  (exposed provenance), so Miri's `-Zmiri-strict-provenance` can no longer be used on the channel. 0.17.0 has the same
+  push. A review found it before this release, and Miri reproduces it when it is told to reuse freed addresses; it has
+  not been seen on real hardware.
+- If a value's `Drop` panics while the receiver is being dropped, the rest of its chain is still leaked, as before.
+  The receiver now still closes and empties the other senders' outboxes, since it alone does that now, and then lets
+  the first panic go on. (Before, each other sender emptied its own outbox when it was dropped.) Values are dropped on
+  the thread that drops the receiver.
+- Costs: a send that wakes nobody has the same atomic operations as before and tests the outbox head it has already
+  loaded for both markers at once. The `SeqCst` accesses to the waiter and the sender count are gone, and so are the
+  `SeqCst` fences for closing: the sleep handshake has one fence on each side, and closing needs none. A sender's drop
+  now runs one `SeqCst` fence (it ran one, a `SeqCst` `fetch_sub` and a `SeqCst` load). Each sender and the receiver
+  allocate one task cell (16 bytes on 64-bit targets) when they are created. Sleeping and waking still allocate nothing.
+- The channel uses loom's atomics under `cfg(gk_loom)`, and `tests/loom_channel.rs` (part of `just loom`) runs the real
+  code: wake-ups against polls by other tasks, held and panicking `unpark`s, the disconnect, and sends, new senders and
+  dropped senders against the receiver's drop. `tests/treiber_channel_progress.rs` reaches the same interleavings with
+  held and panicking wakers, allocations and drops. `just miri` now runs the channel's suites too.
+
 ## 0.17.0
 
 - `GkTreiberChannel` keeps the receiver's sleep in the outbox heads, as `GkParkingStack` does: before it sleeps, the

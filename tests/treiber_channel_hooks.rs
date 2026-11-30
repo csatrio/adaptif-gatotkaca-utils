@@ -24,13 +24,29 @@ use std::{
 };
 
 // ==== Helpers ====
-
+/// Runs `f` on a thread. Fails the test if it takes longer than `seconds` (at most [`LIMIT`]), and passes on its panic,
+/// so a failed assertion and a hang look different.
+#[track_caller]
 fn within<R: Send + 'static>(seconds: u64, f: impl FnOnce() -> R + Send + 'static) -> R {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let thread = thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(seconds)).expect("test timed out")
+    let limit = if cfg!(miri) { LIMIT } else { seconds.min(LIMIT) };
+    match rx.recv_timeout(Duration::from_secs(limit)) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(thread.join().unwrap_err()),
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("HANG: not finished after {limit} s"),
+    }
+}
+
+/// The longest wait, in seconds. Miri's clock counts interpreted steps, not real time, so there the real limit has to
+/// come from whatever runs the test.
+const LIMIT: u64 = if cfg!(miri) { 40 } else { 25 };
+
+/// A workload: `full`, or `small` under Miri.
+const fn load(full: u64, small: u64) -> u64 {
+    if cfg!(miri) { small } else { full }
 }
 
 fn small(slab: usize) -> GkTreiberChannelConfig {
@@ -71,6 +87,8 @@ fn run_traffic<W: GkWaker + Default, M: GkChannelMemory>(channel: &GkTreiberChan
 struct PoolWaker {
     state: Arc<(Mutex<bool>, Condvar)>,
     unparks: Arc<AtomicUsize>,
+    /// Told about each park, by the parking thread, which holds the lock from there until it waits.
+    parking: Option<mpsc::Sender<()>>,
 }
 
 impl GkWaker for PoolWaker {
@@ -79,6 +97,9 @@ impl GkWaker for PoolWaker {
     fn park(&self, timeout: Option<Duration>) {
         let (lock, condvar) = &*self.state;
         let mut woken = lock.lock().unwrap();
+        if let Some(parking) = &self.parking {
+            let _ = parking.send(());
+        }
         // BRANCH: an unpark that came first is consumed at once
         if !*woken {
             woken = condvar.wait_timeout(woken, timeout.unwrap_or(Duration::from_secs(5))).unwrap().0;
@@ -98,7 +119,8 @@ impl GkWaker for PoolWaker {
 fn a_custom_waker_parks_and_is_unparked() {
     within(20, || {
         let channel = GkTreiberChannel::<u64, PoolWaker>::with_config(small(16)).unwrap();
-        let waker = PoolWaker::default();
+        let (parking, parked) = mpsc::channel();
+        let waker = PoolWaker { parking: Some(parking), ..Default::default() };
         let unparks = waker.unparks.clone();
         let mut receiver = channel.receiver_with_waker(waker).unwrap();
         let mut sender = channel.sender().unwrap();
@@ -106,8 +128,10 @@ fn a_custom_waker_parks_and_is_unparked() {
             let value = receiver.recv().unwrap();
             (value, receiver)
         });
-        // BRANCH: let the receiver park first
-        thread::sleep(Duration::from_millis(100));
+        // The receiver has published its waker and is in `park`, so this send must claim and unpark it. A sleep would
+        // not prove that: a receiver that is still spinning needs no wake-up.
+        parked.recv().unwrap();
+        assert_eq!(unparks.load(Ordering::SeqCst), 0);
         let start = Instant::now();
         sender.send(5).unwrap();
         let (value, _receiver) = consumer.join().unwrap();
@@ -121,7 +145,7 @@ fn a_custom_waker_parks_and_is_unparked() {
 fn a_custom_waker_carries_heavy_traffic() {
     within(60, || {
         let channel = GkTreiberChannel::<u64, PoolWaker>::with_config(small(32)).unwrap();
-        run_traffic(&channel, 4, 20_000);
+        run_traffic(&channel, 4, load(20_000, 50));
     });
 }
 
@@ -136,9 +160,9 @@ fn async_receive_on_tokio() {
                 .map(|id| {
                     let mut sender = channel.sender().unwrap();
                     thread::spawn(move || {
-                        for i in 0..5_000 {
+                        for i in 0..load(5_000, 50) {
                             // BRANCH: pause now and then so the receiver task really goes Pending
-                            if i % 1_000 == 0 {
+                            if i % load(1_000, 10) == 0 {
                                 thread::sleep(Duration::from_millis(5));
                             }
                             sender.send(id << 32 | i).unwrap();
@@ -154,7 +178,7 @@ fn async_receive_on_tokio() {
                 }
                 count
             });
-            assert_eq!(consumer.await.unwrap(), 15_000);
+            assert_eq!(consumer.await.unwrap(), 3 * load(5_000, 50));
             for handle in handles {
                 handle.join().unwrap();
             }
@@ -267,7 +291,7 @@ impl Mapping {
 fn every_allocation_goes_through_the_memory_hook() {
     let memory = Counted::new();
     let channel = GkTreiberChannel::<u64, GkThreadWaker, _>::with_memory(small(16), memory.clone()).unwrap();
-    run_traffic(&channel, 4, 2_000);
+    run_traffic(&channel, 4, load(2_000, 50));
     assert!(memory.calls.load(Ordering::SeqCst) > 4);
     drop(channel);
     // BRANCH: shared state, thread channels, slabs, heap nodes and the waker were all given back
@@ -280,16 +304,17 @@ fn many_channels_share_one_region_and_give_it_back() {
     let region = mapping.region();
     let config = small(32);
     // BRANCH: a large number of channels live in the region at once
-    let channels: Vec<_> = (0..200).map(|_| GkTreiberChannel::<u64, GkThreadWaker, _>::with_memory(config, region).unwrap()).collect();
+    let channels: Vec<_> =
+        (0..load(200, 21)).map(|_| GkTreiberChannel::<u64, GkThreadWaker, _>::with_memory(config, region).unwrap()).collect();
     for channel in channels.iter().step_by(20) {
-        run_traffic(channel, 2, 500);
+        run_traffic(channel, 2, load(500, 40));
     }
     drop(channels);
     assert_eq!(region.in_use(), 0);
     // Freed blocks are reused: a second round fits in the same region.
     for _ in 0..3 {
         let channel = GkTreiberChannel::<u64, GkThreadWaker, _>::with_memory(config, region).unwrap();
-        run_traffic(&channel, 3, 1_000);
+        run_traffic(&channel, 3, load(1_000, 40));
     }
     assert_eq!(region.in_use(), 0);
 }
@@ -356,11 +381,11 @@ fn single_producer_has_one_sender_and_keeps_order() {
         let mut sender = channel.sender().unwrap();
         assert_eq!(channel.sender().err(), Some(GkTreiberChannelError::SENDER_TAKEN));
         let producer = thread::spawn(move || {
-            for i in 0..200_000u64 {
+            for i in 0..load(200_000, 300) {
                 sender.send(i).unwrap();
             }
         });
-        for i in 0..200_000u64 {
+        for i in 0..load(200_000, 300) {
             assert_eq!(receiver.recv().unwrap(), i);
         }
         producer.join().unwrap();
@@ -383,7 +408,7 @@ fn single_producer_ping_pong() {
                 reply_tx.send(value + 1).unwrap();
             }
         });
-        for i in 0..20_000 {
+        for i in 0..load(20_000, 100) {
             request_tx.send(i).unwrap();
             assert_eq!(reply_rx.recv().unwrap(), i + 1);
         }
@@ -392,7 +417,6 @@ fn single_producer_ping_pong() {
     });
 }
 
-/// Small enough for Miri: `cargo +nightly miri test --test treiber_channel_hooks small_`.
 #[test]
 fn small_hooks_under_contention() {
     let mut mapping = Mapping::new(64 * 1024);

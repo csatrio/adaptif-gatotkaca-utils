@@ -6,8 +6,11 @@
 //!   ([`GkReceiver::poll_recv`](crate::GkReceiver::poll_recv), [`GkReceiver::recv_async`](crate::GkReceiver::recv_async)),
 //!   which works with tokio, smol, async-std or any executor without depending on one.
 //!
-//! The receiver owns one waker for its whole life (allocated with it), so sleeping never allocates. A sleeping receiver
+//! The receiver has one waker for its whole life (allocated with it), so sleeping never allocates. A sleeping receiver
 //! is woken once, by the first sender that finds it asleep, not once per send.
+//!
+//! A sender may stay inside [`GkWaker::unpark`] for any time, and it may panic there. Neither stops
+//! [`GkReceiver::poll_recv`](crate::GkReceiver::poll_recv); see [`GkAsyncWaker`].
 
 // ==== Import Definition ====
 
@@ -26,6 +29,14 @@ use std::{
 /// thread. `unpark` may run before, during or after `park`: an `unpark` that comes first must make the next `park`
 /// return at once (as `std::thread::park` does with its token), or `park` must return on its own within a bounded
 /// time.
+///
+/// The channel never calls `prepare` (or [`GkAsyncWaker::register`]) while a `park` or an `unpark` runs. So while a
+/// sender is still inside `unpark` from an earlier sleep, a blocking receive can't sleep, and looks for jobs, the
+/// disconnect and its deadline in a loop instead.
+///
+/// Each method may panic. The panic goes to its caller: the receive call, or the send (its value was sent) or the drop
+/// of the sender that called `unpark`. Afterwards the channel works as before. But if `unpark` panics before it
+/// woke the receiver, a `park` that depends on it may never return.
 pub trait GkWaker: Send + Sync + 'static {
     /// Receiver side, before each park: capture what `unpark` needs (for example the current thread).
     fn prepare(&mut self);
@@ -34,11 +45,16 @@ pub trait GkWaker: Send + Sync + 'static {
     /// receiver checks the channel again and parks again if it is still empty.
     fn park(&self, timeout: Option<Duration>);
 
-    /// Sender side, any thread: wakes the receiver.
+    /// Sender side, any thread: wakes the receiver. At most one call runs at a time.
     fn unpark(&self);
 }
 
 /// A [`GkWaker`] that can also wake an async task, for [`GkReceiver::poll_recv`](crate::GkReceiver::poll_recv).
+///
+/// While a sender is still inside [`unpark`](GkWaker::unpark) from an earlier sleep, `poll_recv` can't call
+/// [`register`](Self::register), and it does not wait until it can. The channel then keeps a clone of the task's waker
+/// itself, and the next sender wakes that task directly: for such a sleep neither `register` nor `unpark` is called. So
+/// don't count on `unpark` for anything but waking the registered task.
 pub trait GkAsyncWaker: GkWaker {
     /// Receiver side, before returning `Pending`: remember the task to wake.
     fn register(&mut self, waker: &Waker);
@@ -86,7 +102,7 @@ impl GkWaker for GkThreadWaker {
 
 // ==== Task Waker Definition ====
 
-/// A [`GkAsyncWaker`] for async receivers: `unpark` wakes the task registered by the last `poll_recv`.
+/// A [`GkAsyncWaker`] for async receivers: `unpark` wakes the task that was registered last.
 ///
 /// It also implements blocking [`park`](GkWaker::park), for a receiver that mixes `recv` and `poll_recv`: the thread
 /// then sleeps in short steps of [`step`](Self::step) instead of being unparked.
@@ -113,7 +129,7 @@ impl GkWaker for GkTaskWaker {
 
     #[inline]
     fn unpark(&self) {
-        // BRANCH: a task registered (always, once `poll_recv` returned `Pending`)
+        // BRANCH: a task registered (always, when `poll_recv` published this waker)
         if let Some(waker) = &self.waker {
             waker.wake_by_ref();
         }

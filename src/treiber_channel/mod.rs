@@ -25,25 +25,53 @@
 //! The [`GkReceiver`] polls the outboxes, with `Backoff::spin` between polls
 //! ([`GkTreiberChannelConfig::spin_polls`]), before it sleeps through its [`GkWaker`] (`std::thread::park` by default;
 //! a thread pool or runtime can supply its own, and [`GkTaskWaker`](crate::GkTaskWaker) receives from async code with
-//! [`GkReceiver::recv_async`]). A sleeping receiver publishes its waker; the first producer to swap it out calls
-//! `unpark`, so a sleeping receiver is woken once, not once per send. The waker is handed back after the unpark and
-//! reused by the next sleep, so sleeping does not allocate.
+//! [`GkReceiver::recv_async`]). A sleeping receiver publishes its waker; the first producer to claim it calls
+//! `unpark`, so a sleeping receiver is woken once, not once per send. After the unpark, also one that panics, the waker
+//! is home again for the next sleep.
+//!
+//! `unpark` is user code and may take any time. Until it returns, the waker is in use and can't be prepared for another
+//! sleep. [`GkReceiver::poll_recv`] does not wait for that: it publishes a clone of the task's own waker instead, in a
+//! task cell. The producer that claims it swaps it for a cell of its own, so the receiver always has one for its next
+//! sleep, and wakes the task directly. Every sender and the receiver have one cell from the start, so neither sleeping
+//! nor waking allocates. The blocking receives need the waker's `park`. While they can't have it they keep looking for
+//! jobs, the disconnect and their deadline. The private `wake_slot` module holds the ownership rules and the proof.
 //!
 //! Whether the receiver sleeps is kept in the outboxes themselves, as in [`GkParkingStack`](crate::GkParkingStack): an
-//! outbox head is a parked marker, null or the newest job. A send is one `Release` compare-and-swap and reads nothing
-//! else; only the send that replaces the marker runs a `SeqCst` fence and tries to claim the waiter. Before sleeping,
-//! the receiver publishes the waiter, runs a `SeqCst` fence and marks every empty outbox parked, and stays awake if one
-//! holds jobs. Either the producer's claim sees the waiter or the receiver's marking sees the job.
+//! outbox head is a parked marker, null or the newest job (or the closed marker, see "Closing"). A send is one
+//! `Release` compare-and-swap. Besides the head it reads only the `closed` flag, which changes once. Only the send that
+//! replaces the parked marker runs a `SeqCst` fence and tries to claim the waker. Before sleeping, the receiver
+//! publishes the waker, runs a `SeqCst` fence and marks every empty outbox parked, and stays awake if one holds jobs.
+//! Either the producer's claim sees the waker or the receiver's marking sees the job. A dropping sender does the same
+//! with the sender count instead of an outbox.
 //!
 //! The markers stay when the receiver wakes up, so an idle sender's outbox stays parked and costs the next sleep
 //! nothing; only outboxes that received jobs since the last sleep are marked again. A sender's first push after a sleep
-//! therefore runs the fence and finds the waiter already claimed or never published, at most once per sleep. A new
+//! therefore runs the fence and finds the waker already claimed or never published, at most once per sleep. A new
 //! sender's outbox starts parked, so a receiver that sleeps before it has seen the sender is still woken.
 //!
 //! The receiver works in laps over its senders: it takes one sender's outbox with one atomic swap (an empty outbox
 //! costs only a load), reverses the chain (FIFO per producer), hands it out to the end and moves on to the next sender.
 //! Chains are never joined, so nothing is walked to find a tail, and every sender gets one turn per lap. It parks only
 //! after a whole lap found nothing.
+//!
+//! # Closing
+//!
+//! The receiver's drop closes the channel with one swap per list: the registry's head, then each outbox's head, becomes
+//! a closed marker that is never replaced, and the same swap takes what the list held. A send or a new sender publishes
+//! with a compare-and-swap of the same head, so it is either before the swap, and the receiver's drop handles it, or
+//! after it, and then it is refused. So once a send that returned `Ok` and the receiver's drop have both returned, the
+//! value was received or dropped, even while its sender lives, and a refused value is handed back untouched. This needs
+//! no fence, and costs a send no atomic operation: it tests the head it has loaded for the marker, with the same test
+//! that finds the parked one. The `closed` flag only refuses work early.
+//!
+//! The values are dropped on the thread that drops the receiver, never by a send or by a sender's drop. Their `Drop` may
+//! use the channel: sends and new senders are refused, and senders may be dropped. If it panics, the rest of that chain
+//! (one sender's values that were taken together) is leaked, with the memory of its thread channel: those values are
+//! never dropped. Every outbox is still closed and the other chains are still dropped, and then the first panic goes on.
+//! (If the thread was already unwinding, that aborts the process, as any panic that leaves a `Drop` does then.)
+//!
+//! A channel whose receiver was never taken drops its values with its last handle, which may be a sender, and there a
+//! panic leaks all that is left. A receiver that is leaked ([`std::mem::forget`]) never closes its channel.
 //!
 //! # Lifetime of a thread channel
 //!
@@ -57,10 +85,10 @@
 //!
 //! Every allocation goes through the channel's [`GkChannelMemory`] (the heap by default, or a region you map yourself
 //! through [`GkTreiberChannel::with_memory`] and [`GkRegionMemory`](crate::GkRegionMemory)). Only four things allocate:
-//! creating the channel (its shared state), creating a sender (its thread channel and slab), taking the receiver (its
-//! waker), and an unbounded send whose sender has no empty node left. Warm sends and receives never allocate, and no
-//! error path does. When the memory is exhausted, creating fails with `OUT_OF_MEMORY` and an unbounded send returns
-//! `Full`.
+//! creating the channel (its shared state), creating a sender (its thread channel, slab and task cell), taking the
+//! receiver (its waker and task cell), and an unbounded send whose sender has no empty node left. Warm sends and
+//! receives never allocate, and no error path does, except that a call that fails half-way gives back what it had. When
+//! the memory is exhausted, creating fails with `OUT_OF_MEMORY` and an unbounded send returns `Full`.
 //!
 //! # One producer
 //!
@@ -81,25 +109,39 @@
 pub mod channel_memory;
 pub mod channel_waker;
 pub mod mpmc;
+#[cfg(all(test, not(gk_loom)))]
+mod registry_tests;
+mod wake_slot;
 
-use crate::treiber_stack::{GkTreiberPtr, TreiberNode};
+use crate::treiber_stack::TreiberNode;
 use channel_memory::{GkChannelMemory, GkHeapMemory};
 use channel_waker::{GkAsyncWaker, GkThreadWaker, GkWaker};
 use crossbeam_utils::{Backoff, CachePadded};
+use wake_slot::{GkTaskCell, GkWakeSlot};
 
 use std::{
     alloc::Layout,
+    any::Any,
     fmt,
     future::Future,
     marker::PhantomData,
     mem::MaybeUninit,
     ops::Deref,
+    panic::{self, AssertUnwindSafe},
     pin::Pin,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering, fence},
+    // Links inside chains, and the owner's chunk list. They synchronise nothing (always `Relaxed`), so they stay `std`
+    // atomics in the loom models too.
+    sync::atomic::{AtomicPtr as Link, Ordering},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+
+// Everything threads synchronise through. The loom models (tests/loom_channel.rs) run this very code.
+#[cfg(gk_loom)]
+use loom::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, fence};
+#[cfg(not(gk_loom))]
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, fence};
 
 // ==== Constants ====
 
@@ -335,13 +377,52 @@ unsafe fn free_value<X, M: GkChannelMemory>(memory: &M, ptr: *mut X) {
     }
 }
 
+// ==== Other Helpers ====
+
+/// One step of a wait for another thread: spins at first, then yields.
+#[inline]
+fn snooze(_backoff: &Backoff) {
+    #[cfg(not(gk_loom))]
+    _backoff.snooze();
+    // Loom must be told that only another thread can make progress.
+    #[cfg(gk_loom)]
+    loom::thread::yield_now();
+}
+
+/// Runs steps of a `Drop` that call user code and keeps the first panic for the end, so a panic skips none of the
+/// steps after it. What the panicking step itself had left to do is skipped.
+#[derive(Default)]
+struct GkFirstPanic(Option<Box<dyn Any + Send>>);
+
+impl GkFirstPanic {
+    fn run(&mut self, step: impl FnOnce()) {
+        // `AssertUnwindSafe`: every step leaves the channel's own state consistent before it calls user code.
+        // BRANCH: the step panicked
+        if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(step)) {
+            // BRANCH: keep the first and drop a later one; if its payload's drop panics as well, that payload is leaked
+            if self.0.is_none() {
+                self.0 = Some(panic);
+            } else if let Err(again) = panic::catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+                std::mem::forget(again);
+            }
+        }
+    }
+
+    /// Goes on with the first panic, if there was one.
+    fn resume(self) {
+        if let Some(panic) = self.0 {
+            panic::resume_unwind(panic);
+        }
+    }
+}
+
 // ==== Node Definition ====
 
 /// One job slot: a link and the payload, nothing else (a `u64` job is 16 bytes, eight to a 128-byte line). Lives in
 /// a thread channel's slab or in one of the chunks it grew into; freed with the channel. The node does not record its
 /// producer: the receiver takes a whole chain from one outbox at a time and knows whose it is.
 struct GkJobNode<T, M: GkChannelMemory> {
-    next: AtomicPtr<GkJobNode<T, M>>,
+    next: Link<GkJobNode<T, M>>,
     /// Initialised from the send until the receiver moves it out; uninitialised everywhere else.
     payload: MaybeUninit<T>,
 }
@@ -356,7 +437,7 @@ unsafe fn link_nodes<T, M: GkChannelMemory>(base: *mut GkJobNode<T, M>, len: usi
         // Safety: `i` is inside the block; `i + 1` is at most one past the end.
         unsafe {
             let next = if i + 1 < len { base.add(i + 1) } else { tail };
-            base.add(i).write(GkJobNode { next: AtomicPtr::new(next), payload: MaybeUninit::uninit() });
+            base.add(i).write(GkJobNode { next: Link::new(next), payload: MaybeUninit::uninit() });
         }
     }
     if len == 0 { tail } else { base }
@@ -387,7 +468,7 @@ impl<T, M: GkChannelMemory> TreiberNode for GkJobNode<T, M> {
     type Value = MaybeUninit<T>;
 
     #[inline(always)]
-    fn next(&self) -> &AtomicPtr<Self> {
+    fn next(&self) -> &Link<Self> {
         &self.next
     }
 
@@ -413,27 +494,53 @@ fn parked<T, M: GkChannelMemory>() -> *mut GkJobNode<T, M> {
     ptr::without_provenance_mut(1)
 }
 
-/// Pushes a filled node onto an outbox and publishes it with a `Release` compare-and-swap. Returns true if it replaced
-/// the parked marker: the receiver may be asleep, and the caller must call [`GkShared::wake_parked`].
+/// The head of an outbox, or of the registry, once the receiver is gone. It never changes again, and nothing can be
+/// pushed. A state like [`parked`]: nodes and thread channels are aligned and this is 3. See "Closing" in the module
+/// docs.
+#[inline(always)]
+fn closed<N>() -> *mut N {
+    ptr::without_provenance_mut(3)
+}
+
+/// True if an outbox head is a state (parked or closed), not a job or null: the states are odd, so one test of the
+/// value already loaded finds both.
+#[inline(always)]
+fn is_state<N>(head: *mut N) -> bool {
+    head.addr() & 1 != 0
+}
+
+/// Pushes a filled node onto an outbox and publishes it with a `Release` compare-and-swap. Returns the head it
+/// replaced, or `closed()` if the receiver is gone: then nothing was published and the caller keeps the node. If the
+/// result is `parked()`, the receiver may be asleep, and the caller must wake it ([`GkWakeSlot::wake`]).
 ///
-/// The marker shares the head with the jobs, so the push needs no second look at shared state, and no `SeqCst`.
+/// The states share the head with the jobs, so the push needs no second look at shared state, and no `SeqCst`.
 ///
 /// # Safety
 /// `node` must be valid, owned by the caller and in no stack; `outbox` must belong to the caller's thread channel.
 #[inline(always)]
-unsafe fn submit<T, M: GkChannelMemory>(outbox: &AtomicPtr<GkJobNode<T, M>>, node: *mut GkJobNode<T, M>) -> bool {
+unsafe fn submit<T, M: GkChannelMemory>(outbox: &AtomicPtr<GkJobNode<T, M>>, node: *mut GkJobNode<T, M>) -> *mut GkJobNode<T, M> {
     let mut head = outbox.load(Ordering::Relaxed);
     loop {
-        // The marker is a state, not a node: the chain ends at null.
-        let link = if head == parked() { ptr::null_mut() } else { head };
+        let link = if is_state(head) {
+            // BRANCH: the receiver took its last chain. Relaxed is enough to know: the marker is never replaced, and
+            // the node was not published.
+            if head == closed() {
+                return head;
+            }
+            // The parked marker is a state, not a node: the chain ends at null.
+            ptr::null_mut()
+        } else {
+            head
+        };
         // Safety: the node is ours until the CAS publishes it.
         unsafe { (*node).next.store(link, Ordering::Relaxed) };
         // Release: the receiver's Acquire swap sees the payload and the link (every push is a read-modify-write of the
         // head, so all of them are in one release sequence).
         match outbox.compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed) {
             // BRANCH: published
-            Ok(_) => return head == parked(),
-            // BRANCH: the receiver took the chain or marked the outbox meanwhile (only it competes with the owner)
+            Ok(_) => return head,
+            // BRANCH: the receiver took the chain, or marked or closed the outbox meanwhile (only it competes with the
+            // owner)
             Err(current) => head = current,
         }
     }
@@ -443,7 +550,8 @@ unsafe fn submit<T, M: GkChannelMemory>(outbox: &AtomicPtr<GkJobNode<T, M>>, nod
 /// outbox holds no job, and its owner's next push still wakes the receiver.
 ///
 /// # Safety
-/// Only the receiver, or a dropping sender once the receiver is gone, may take an outbox.
+/// Only the live receiver may take an outbox. (Its drop, and a channel whose receiver was never taken, close the
+/// outboxes instead: see [`retire`].)
 #[inline(always)]
 unsafe fn take_outbox<T, M: GkChannelMemory>(outbox: &AtomicPtr<GkJobNode<T, M>>) -> *mut GkJobNode<T, M> {
     let head = outbox.load(Ordering::Relaxed);
@@ -454,7 +562,7 @@ unsafe fn take_outbox<T, M: GkChannelMemory>(outbox: &AtomicPtr<GkJobNode<T, M>>
     // Acquire pairs with the pushes' Release compare-and-swap.
     let taken = outbox.swap(ptr::null_mut(), Ordering::Acquire);
     // Only the receiver marks an outbox, and it is not marking while it takes.
-    debug_assert!(taken != parked(), "an outbox was marked while it was taken");
+    debug_assert!(!is_state(taken), "an outbox was marked or closed while it was taken");
     taken
 }
 
@@ -509,7 +617,7 @@ unsafe fn return_orphaned<T, M: GkChannelMemory>(channel: *const GkThreadChannel
 
 /// The outbox head and the owner-gone flag share a cache line: the receiver reads the flag right after the head.
 struct GkOutbox<T, M: GkChannelMemory> {
-    /// Submitted nodes: the owner pushes, the receiver takes the chain.
+    /// Submitted nodes: the owner pushes, the receiver takes the chain. Or a state: `parked()` or `closed()`.
     head: AtomicPtr<GkJobNode<T, M>>,
     /// Set by the owner's drop, after its last push.
     gone: AtomicBool,
@@ -521,14 +629,14 @@ struct GkThreadChannel<T, M: GkChannelMemory> {
     inbox: CachePadded<AtomicPtr<GkJobNode<T, M>>>,
     outbox: CachePadded<GkOutbox<T, M>>,
     /// Link in the registry stack, then in the receiver's private list.
-    registry_next: AtomicPtr<GkThreadChannel<T, M>>,
+    registry_next: Link<GkThreadChannel<T, M>>,
     /// Counts still owed after the owner is gone; see the module docs.
     pending: AtomicIsize,
     /// The slab (`slab_len` nodes), freed with the channel.
     slab: *mut GkJobNode<T, M>,
     slab_len: usize,
     /// Chunks the owner grew into, freed with the channel. Only the owner changes the list (on growth and `shrink`).
-    chunks: AtomicPtr<GkChunk>,
+    chunks: Link<GkChunk>,
     /// Where the channel, its slab and its heap nodes were allocated. Kept here so whoever frees the channel (any
     /// thread, after the receiver and the sender are gone) can give the memory back.
     memory: M,
@@ -538,7 +646,7 @@ impl<T, M: GkChannelMemory> TreiberNode for GkThreadChannel<T, M> {
     type Value = ();
 
     #[inline(always)]
-    fn next(&self) -> &AtomicPtr<Self> {
+    fn next(&self) -> &Link<Self> {
         &self.registry_next
     }
 
@@ -565,12 +673,37 @@ unsafe fn release<T, M: GkChannelMemory>(channel: *const GkThreadChannel<T, M>, 
     }
 }
 
+/// Allocates a thread channel with a slab of `slab_len` nodes, which are still uninitialised. `None`, with nothing
+/// allocated, if the memory is exhausted.
+fn alloc_channel<T, M: GkChannelMemory>(memory: &M, slab_len: usize) -> Option<*mut GkThreadChannel<T, M>> {
+    let slab = alloc_slab::<T, M>(memory, slab_len)?;
+    let channel = GkThreadChannel {
+        inbox: CachePadded::new(AtomicPtr::new(ptr::null_mut())),
+        // Parked from the start: the receiver may be asleep before it has ever seen this sender, so the first push must
+        // wake it.
+        outbox: CachePadded::new(GkOutbox { head: AtomicPtr::new(parked()), gone: AtomicBool::new(false) }),
+        registry_next: Link::new(ptr::null_mut()),
+        pending: AtomicIsize::new(0),
+        slab,
+        slab_len,
+        chunks: Link::new(ptr::null_mut()),
+        memory: memory.clone(),
+    };
+    let channel = alloc_value(memory, channel);
+    // BRANCH: no room for the channel; give the slab back
+    if channel.is_none() {
+        // Safety: the slab was just allocated with this length and holds nothing.
+        unsafe { free_slab(memory, slab, slab_len) };
+    }
+    channel
+}
+
 /// Frees the slab and the channel.
 ///
 /// # Safety
 /// No node of the channel may be in use and no pointer to it may be used afterwards.
 unsafe fn free_channel<T, M: GkChannelMemory>(channel: *const GkThreadChannel<T, M>) {
-    // Safety: `slab` and `channel` come from `GkTreiberChannel::sender` and are freed once.
+    // Safety: `slab` and `channel` come from `alloc_channel` and are freed once.
     unsafe {
         let memory = (*channel).memory.clone();
         let mut chunk = (*channel).chunks.load(Ordering::Relaxed);
@@ -618,22 +751,19 @@ unsafe fn free_slab<T, M: GkChannelMemory>(memory: &M, slab: *mut GkJobNode<T, M
     }
 }
 
-/// Drops the payloads of everything in an outbox and sends the nodes home in one batch.
+/// Drops the payloads of a chain taken from `channel`'s outbox (it may be null) and sends the nodes home in one batch.
+/// If a payload's `Drop` panics, the rest of the chain and the thread channel are leaked: its nodes never go home.
 ///
 /// # Safety
-/// `channel` must be valid.
-unsafe fn drain_outbox<T, M: GkChannelMemory>(channel: *const GkThreadChannel<T, M>) {
-    // Safety: the outbox is valid; reaping gives this thread the whole chain.
-    let outbox = unsafe { &(*channel).outbox };
-    // Safety: called by the receiver (retiring the channel) or by the owner once the receiver is gone.
-    let first = unsafe { take_outbox(&outbox.head) };
+/// `channel` must be valid, and the chain must be its own, owned by the caller, and hold payloads.
+unsafe fn drop_jobs<T, M: GkChannelMemory>(channel: *const GkThreadChannel<T, M>, first: *mut GkJobNode<T, M>) {
     // BRANCH: nothing submitted
     if first.is_null() {
         return;
     }
     let (mut node, mut last, mut count) = (first, first, 0usize);
     while !node.is_null() {
-        // Safety: nodes of a reaped chain are valid, owned by this loop, and hold a payload.
+        // Safety: nodes of a taken chain are valid, owned by this loop, and hold a payload.
         unsafe {
             let next = (*node).next.load(Ordering::Relaxed);
             ptr::drop_in_place((*node).payload.as_mut_ptr());
@@ -664,19 +794,16 @@ unsafe fn count_chain<T, M: GkChannelMemory>(mut node: *mut GkJobNode<T, M>) -> 
 
 /// State shared by the receiver and every sender. Allocated in the channel's memory and counted by [`GkSharedRef`].
 struct GkShared<T, W: GkWaker, M: GkChannelMemory> {
-    /// The receiver's waker while it is (about to be) asleep; null otherwise. The receiver publishes it before it parks;
-    /// the first producer to swap it out calls `unpark` and hands it back through `spare`.
-    waiter: CachePadded<AtomicPtr<W>>,
-    /// Thread channels that have not been seen by the receiver yet.
+    /// What the receiver sleeps with, and who may use it.
+    wake: CachePadded<GkWakeSlot<W>>,
+    /// Thread channels that have not been seen by the receiver yet; `closed()` once the receiver is gone.
     registry: CachePadded<AtomicPtr<GkThreadChannel<T, M>>>,
-    /// The receiver's waker while it is not published in `waiter` (and not held by a waking producer). There is one per
-    /// receiver, allocated with it, so parking never allocates.
-    spare: AtomicPtr<W>,
     /// Handles to this state: channel factories, senders and the receiver.
     refs: AtomicUsize,
     /// Live senders; the receiver reports `DISCONNECTED` when it reaches zero and the chains are empty.
     senders: AtomicUsize,
-    /// Set when the receiver is dropped.
+    /// Set first when the receiver is dropped. A hint (`Relaxed`) that refuses work early. What decides is the
+    /// `closed()` marker in the registry and in each outbox.
     closed: AtomicBool,
     /// Set by `receiver()`; there is one receiver.
     receiver_taken: AtomicBool,
@@ -687,73 +814,76 @@ struct GkShared<T, W: GkWaker, M: GkChannelMemory> {
 }
 
 impl<T, W: GkWaker, M: GkChannelMemory> GkShared<T, W, M> {
-    /// Wakes the receiver after a push replaced the parked marker of an outbox. The receiver may be asleep, about to
-    /// sleep, or awake with the marker left over from an earlier sleep (then the waiter is null and nothing happens).
-    #[cold]
-    #[inline(never)]
-    fn wake_parked(&self) {
-        // SeqCst: pairs with the receiver's fence between publishing its waker and marking the outboxes. If the
-        // receiver's fence comes first, the load in `wake` sees the waker; if ours does, the receiver's look at this
-        // outbox (or at the registry, for a sender it has not seen yet) sees the push and it does not sleep.
-        fence(Ordering::SeqCst);
-        self.wake();
+    /// Adds `channel` to the registry. Returns false if the receiver is gone: nothing can reach `channel` then.
+    ///
+    /// # Safety
+    /// `channel` must be valid, owned by the caller and in no list. Once registered, it stays valid until the
+    /// registration is released ([`release`]).
+    unsafe fn register(&self, channel: *mut GkThreadChannel<T, M>) -> bool {
+        // A link of the registry is good for its address only: `take_registry` makes the pointer again from that.
+        let _ = channel.expose_provenance();
+        let backoff = Backoff::new();
+        let mut head = self.registry.load(Ordering::Relaxed);
+        // BRANCH: until registered, or the receiver took the registry for the last time. Relaxed is enough to know: the
+        // marker is never replaced, and the channel was not published.
+        while head != closed() {
+            // Safety: the channel is ours until the CAS publishes it.
+            unsafe { (*channel).registry_next.store(head, Ordering::Relaxed) };
+            #[cfg(all(test, not(gk_loom)))]
+            registry_tests::before_registry_claim();
+            // Release publishes the initialised channel to the receiver's Acquire swap.
+            match self.registry.compare_exchange_weak(head, channel, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return true,
+                // BRANCH: lost a race with another new sender, or with the receiver
+                Err(current) => {
+                    head = current;
+                    backoff.spin();
+                }
+            }
+        }
+        false
     }
 
-    /// Wakes the receiver if it is parked. Call right after a `SeqCst` publish of the change it must see (a dropping
-    /// sender's `senders` decrement; jobs use [`wake_parked`](Self::wake_parked)).
-    #[inline(always)]
-    fn wake_if_parked(&self) {
-        // SeqCst: with the caller's SeqCst publish, either this load sees the waiter or the receiver's poll (after its
-        // SeqCst fence) sees the publish.
-        // BRANCH: nobody is waiting, which is almost always
-        if !self.waiter.load(Ordering::SeqCst).is_null() {
-            self.wake();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn wake(&self) {
-        // Look before claiming: a receiver that is awake (a marker left from an earlier sleep) or already claimed costs
-        // a load, not a write to a line every producer reads.
-        let waiter = self.waiter.load(Ordering::Relaxed);
-        // BRANCH: nobody is waiting
-        if waiter.is_null() {
-            return;
-        }
-        // Claim the waiter: only the producer that takes it out unparks, so a parked receiver costs one wakeup, not one
-        // per send. Acquire: the receiver's `prepare` / `register` must be visible before `unpark` reads the waker.
-        // BRANCH: another producer (or the receiver itself) claimed it first
-        if self.waiter.compare_exchange(waiter, ptr::null_mut(), Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            // Safety: the claim gave this thread the only pointer to the receiver's waker; `unpark` takes `&self`.
-            unsafe { (*waiter).unpark() };
-            self.stash(waiter);
-        }
-    }
-
-    /// Hands the receiver's waker back for its next park.
+    /// Takes the newly registered thread channels, newest first, and leaves `replacement` (null or `closed()`).
+    ///
+    /// It makes every link of the taken list again from its address. A sender writes its link before its
+    /// compare-and-swap, which compares addresses only: in between, the head it saw may be retired and freed, and a new
+    /// channel at the same address become the head. The link then has the right address, but its pointer belongs to the
+    /// freed allocation, and using it is undefined behaviour. The sender can't correct it, as the link is public once the
+    /// swap succeeds. (The head itself comes out of the atomic with the pointer that was last stored, which is good.)
     #[inline]
-    fn stash(&self, waker: *mut W) {
-        // Release: our last use of the waker happens before the receiver changes it again.
-        let previous = self.spare.swap(waker, Ordering::Release);
-        debug_assert!(previous.is_null(), "one waker per receiver");
+    fn take_registry(&self, replacement: *mut GkThreadChannel<T, M>) -> *mut GkThreadChannel<T, M> {
+        // Acquire pairs with the Release in `register`. Every registration is a read-modify-write of the head, so this
+        // sees all the channels, not only the newest.
+        let taken = self.registry.swap(replacement, Ordering::Acquire);
+        let mut channel = taken;
+        // BRANCH: one iteration per taken channel; none if the registry was empty or closed
+        while !channel.is_null() && channel != closed() {
+            // Safety: a taken channel is valid, and its link is the taker's now.
+            let link = unsafe { &(*channel).registry_next };
+            // The address is of a live channel (or zero), and `register` exposed that channel's pointer.
+            let next = ptr::with_exposed_provenance_mut(link.load(Ordering::Relaxed).addr());
+            link.store(next, Ordering::Relaxed);
+            channel = next;
+        }
+        taken
     }
 }
 
 impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkShared<T, W, M> {
     fn drop(&mut self) {
-        for waker in [*self.waiter.get_mut(), *self.spare.get_mut()] {
-            // BRANCH: the receiver's waker is still around
-            if !waker.is_null() {
-                // Safety: nothing else can reach the shared state any more; the waker came from `alloc_value`.
-                unsafe { free_value(&self.memory, waker) };
-            }
+        let hook = self.wake.hook();
+        // BRANCH: the receiver was taken
+        if !hook.is_null() {
+            // Safety: nothing else can reach the shared state any more; the hook came from `alloc_value`.
+            unsafe { free_value(&self.memory, hook) };
         }
-        // Every sender and the receiver are gone, so these channels are orphaned and nobody else uses the registry.
-        let mut channel = self.registry.reap_all().into_inner();
+        // The receiver's drop retires every channel and closes the registry. This is for a channel whose receiver was
+        // never taken. Every sender is gone, so nobody else uses the registry.
+        let mut channel = self.take_registry(closed());
         // BRANCH: one iteration per channel that the receiver never saw
-        while !channel.is_null() {
-            // Safety: the channel is valid until its registration is released, so read the link first.
+        while !channel.is_null() && channel != closed() {
+            // Safety: each registered channel is retired exactly once; read the link before releasing it.
             let next = unsafe { (*channel).registry_next.load(Ordering::Relaxed) };
             unsafe { retire(channel) };
             channel = next;
@@ -811,14 +941,25 @@ impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkSharedRef<T, W, M> {
     }
 }
 
-/// The receiver is done with a thread channel: drop what is left in its outbox and release the registration.
+/// The receiver is done with a thread channel: closes its outbox, drops what is left in it and releases the
+/// registration. If a payload's `Drop` panics, the outbox is closed already and the registration is never released.
+///
+/// One swap takes the last chain and closes the outbox. Each push is before the swap, and its value is dropped here, or
+/// after it, and then it is refused and its value handed back ([`submit`]). Nothing can be pushed and left behind.
 ///
 /// # Safety
-/// `channel` must be valid and registered, and must not be retired twice.
+/// `channel` must be valid and registered, its list must be owned by the caller, and it must not be retired twice. The
+/// receiver must be dropping, or must never have existed.
 unsafe fn retire<T, M: GkChannelMemory>(channel: *const GkThreadChannel<T, M>) {
-    // Safety: forwarded from this function's contract.
+    // Safety: forwarded from this function's contract. The channel is valid until `release`, also if a payload's drop
+    // drops its sender: the registration still holds a count.
     unsafe {
-        drain_outbox(channel);
+        // Acquire pairs with the pushes' Release compare-and-swap. Nothing is published, so there is no Release half.
+        let outbox = &(*channel).outbox;
+        let taken = outbox.head.swap(closed(), Ordering::Acquire);
+        debug_assert!(taken != closed(), "a channel was retired twice");
+        // BRANCH: a parked outbox holds no job
+        drop_jobs(channel, if taken == parked() { ptr::null_mut() } else { taken });
         release(channel, 1);
     }
 }
@@ -834,7 +975,8 @@ pub struct GkTreiberChannel<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = 
     shared: GkSharedRef<T, W, M>,
 }
 
-// Safety: the factory only hands out senders and the receiver; the shared state is atomics, `W` and `M` are `Send + Sync`.
+// Safety: the factory only hands out senders and the receiver; the shared state is atomics, `W` and `M` are `Send + Sync`,
+// and so is the task waker in a published cell.
 unsafe impl<T: Send, W: GkWaker, M: GkChannelMemory> Send for GkTreiberChannel<T, W, M> {}
 unsafe impl<T: Send, W: GkWaker, M: GkChannelMemory> Sync for GkTreiberChannel<T, W, M> {}
 
@@ -872,15 +1014,14 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory + Default> GkTreiberChannel<T, W, M
 }
 
 impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
-    /// Creates a channel whose every allocation (shared state, thread channels, slabs, heap nodes, the receiver's waker)
-    /// comes from `memory`. Fails with `INVALID_CONFIG` if `config` is rejected and with `OUT_OF_MEMORY` if `memory` has
+    /// Creates a channel whose every allocation (shared state, thread channels, slabs, heap nodes, task cells, the
+    /// receiver's waker) comes from `memory`. Fails with `INVALID_CONFIG` if `config` is rejected and with `OUT_OF_MEMORY` if `memory` has
     /// no room; neither error allocates.
     pub fn with_memory(config: GkTreiberChannelConfig, memory: M) -> Result<Self, GkTreiberChannelError> {
         config.validate()?;
         let shared = GkSharedRef::new(GkShared {
-            waiter: CachePadded::new(AtomicPtr::new(ptr::null_mut())),
+            wake: CachePadded::new(GkWakeSlot::new()),
             registry: CachePadded::new(AtomicPtr::new(ptr::null_mut())),
-            spare: AtomicPtr::new(ptr::null_mut()),
             refs: AtomicUsize::new(1),
             senders: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -903,9 +1044,9 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
         &self.shared.memory
     }
 
-    /// Creates the sender of the calling thread: allocates its thread channel (one slab) and registers it. Fails with
-    /// `CLOSED` if the receiver is gone, `SENDER_TAKEN` on the second call of a `single_producer` channel, and
-    /// `OUT_OF_MEMORY` if the memory has no room (nothing stays allocated).
+    /// Creates the sender of the calling thread: allocates its thread channel (one slab) and task cell, and registers
+    /// it. Fails with `CLOSED` if the receiver is gone, `SENDER_TAKEN` on the second call of a `single_producer`
+    /// channel, and `OUT_OF_MEMORY` if the memory has no room (nothing stays allocated).
     ///
     /// A sender is meant to be used by one thread at a time; it can be moved to another thread.
     pub fn sender(&self) -> Result<GkSender<T, W, M>, GkTreiberChannelError> {
@@ -918,48 +1059,48 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
         if config.single_producer && self.shared.sender_taken.swap(true, Ordering::AcqRel) {
             return Err(GkTreiberChannelError::SENDER_TAKEN);
         }
+        let sender = self.new_sender();
+        // BRANCH: let a later call try again
+        if sender.is_err() && config.single_producer {
+            self.shared.sender_taken.store(false, Ordering::Release);
+        }
+        sender
+    }
+
+    /// Allocates and registers a sender; an error leaves nothing behind.
+    fn new_sender(&self) -> Result<GkSender<T, W, M>, GkTreiberChannelError> {
+        let GkTreiberChannelConfig { slab_nodes: nodes, grow_nodes, bounded, .. } = self.shared.config;
         let memory = &self.shared.memory;
-        let nodes = config.slab_nodes;
-        let channel = alloc_slab::<T, M>(memory, nodes).and_then(|slab| {
-            let channel = GkThreadChannel {
-                inbox: CachePadded::new(AtomicPtr::new(ptr::null_mut())),
-                // Parked from the start: the receiver may be asleep before it has ever seen this sender, so the first
-                // push must wake it.
-                outbox: CachePadded::new(GkOutbox { head: AtomicPtr::new(parked()), gone: AtomicBool::new(false) }),
-                registry_next: AtomicPtr::new(ptr::null_mut()),
-                pending: AtomicIsize::new(0),
-                slab,
-                slab_len: nodes,
-                chunks: AtomicPtr::new(ptr::null_mut()),
-                memory: memory.clone(),
-            };
-            let allocated = alloc_value(memory, channel);
-            // BRANCH: no room for the channel; give the slab back
-            if allocated.is_none() {
-                // Safety: the slab was just allocated with this length and holds nothing.
-                unsafe { free_slab(memory, slab, nodes) };
-            }
-            allocated.map(|channel| (channel, slab))
-        });
-        let Some((channel, slab)) = channel else {
-            // BRANCH: let a later call try again
-            if config.single_producer {
-                self.shared.sender_taken.store(false, Ordering::Release);
-            }
+        let channel = alloc_channel(memory, nodes).ok_or(GkTreiberChannelError::OUT_OF_MEMORY)?;
+        let Some(cell) = alloc_value(memory, GkTaskCell::new()) else {
+            // Safety: the channel was just allocated, and nothing else knows it.
+            unsafe { free_channel(channel) };
             return Err(GkTreiberChannelError::OUT_OF_MEMORY);
         };
         // The channel exists first, so the slab is built and chained into the local list in one pass.
         // Safety: the slab is fresh and holds `nodes` nodes.
-        let local = unsafe { link_nodes(slab, nodes, ptr::null_mut()) };
+        let local = unsafe { link_nodes((*channel).slab, nodes, ptr::null_mut()) };
+        // Counted first, so a receiver that knows the channel does not see a disconnect.
         self.shared.senders.fetch_add(1, Ordering::Relaxed);
-        // Release (inside the push) publishes the initialised channel to the receiver.
-        self.shared.registry.push_to_stack(channel);
+        // Safety: the channel is initialised and ours; it stays valid until its counts are released.
+        // BRANCH: the receiver was dropped meanwhile, and will not look at the registry again
+        if !unsafe { self.shared.register(channel) } {
+            self.shared.senders.fetch_sub(1, Ordering::Relaxed);
+            // Safety: neither was published; the nodes hold no payload.
+            unsafe {
+                free_value(memory, cell);
+                free_channel(channel);
+            }
+            return Err(GkTreiberChannelError::CLOSED);
+        }
         Ok(GkSender {
             channel,
             local,
+            // Safety: `alloc_value` never returns null.
+            cell: unsafe { NonNull::new_unchecked(cell) },
             allocated: nodes,
-            grow_nodes: config.grow_nodes,
-            bounded: config.bounded,
+            grow_nodes,
+            bounded,
             shared: self.shared.clone(),
             _not_sync: PhantomData,
         })
@@ -974,18 +1115,28 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
     }
 
     /// Takes the single receiver, which sleeps and is woken with `waker`. Fails with `RECEIVER_TAKEN` if it was taken
-    /// already, and with `OUT_OF_MEMORY` if the memory has no room for the waker (the receiver can be taken again).
+    /// already, and with `OUT_OF_MEMORY` if the memory has no room for the waker and the receiver's task cell (the
+    /// receiver can be taken again).
     pub fn receiver_with_waker(&self, waker: W) -> Result<GkReceiver<T, W, M>, GkTreiberChannelError> {
         // BRANCH: only one receiver may exist
         if self.shared.receiver_taken.swap(true, Ordering::AcqRel) {
             return Err(GkTreiberChannelError::RECEIVER_TAKEN);
         }
-        // The one waker the receiver parks with, for its whole life, so parking never allocates.
-        let Some(waker) = alloc_value(&self.shared.memory, waker) else {
+        // Everything the receiver sleeps with, for its whole life, so sleeping never allocates. The cell first: only the
+        // waker has to be dropped when there is no room for it, which `alloc_value` does.
+        let memory = &self.shared.memory;
+        let cell = alloc_value(memory, GkTaskCell::new());
+        let hook = cell.and_then(|_| alloc_value(memory, waker));
+        let (Some(cell), Some(hook)) = (cell, hook) else {
+            if let Some(cell) = cell {
+                // Safety: the cell was just allocated and nothing else knows it.
+                unsafe { free_value(memory, cell) };
+            }
             self.shared.receiver_taken.store(false, Ordering::Release);
             return Err(GkTreiberChannelError::OUT_OF_MEMORY);
         };
-        self.shared.stash(waker);
+        // Safety: the hook is fresh, and freed only when the shared state is dropped.
+        unsafe { self.shared.wake.set_hook(hook) };
         let config = self.shared.config;
         Ok(GkReceiver {
             head: ptr::null_mut(),
@@ -997,6 +1148,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
             lifo: config.lifo,
             chain_len: 0,
             pace: Backoff::new(),
+            cell: NonNull::new(cell),
             published: false,
             return_batch: config.return_batch,
             spin_polls: config.spin_polls,
@@ -1013,6 +1165,8 @@ pub struct GkSender<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeapMe
     channel: *const GkThreadChannel<T, M>,
     /// Empty nodes ready to fill; only this sender touches them.
     local: *mut GkJobNode<T, M>,
+    /// This sender's own task cell, swapped for the receiver's when it wakes a task (see [`wake_slot`]).
+    cell: NonNull<GkTaskCell>,
     /// Nodes this thread channel owns (slab + chunks), at home or away.
     allocated: usize,
     /// Copied from the config so the send path does not reach into the shared state for them.
@@ -1022,12 +1176,14 @@ pub struct GkSender<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeapMe
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
-// Safety: the sender can move to another thread as a whole (the local chain moves with it); `Cell` in the marker keeps it !Sync.
+// Safety: the sender can move to another thread as a whole (the local chain moves with it, and so does the task cell, which
+// holds at most a `Waker`, which is `Send`); `Cell` in the marker keeps it !Sync.
 unsafe impl<T: Send, W: GkWaker, M: GkChannelMemory> Send for GkSender<T, W, M> {}
 
 impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
-    /// Submits `value` to the receiver. Hands the value back if the receiver is gone. On a bounded channel it first waits
-    /// for an empty node if every node of this sender holds a job the receiver has not taken yet.
+    /// Submits `value` to the receiver. Hands the value back if the receiver is gone; what `Ok` means is described at
+    /// [`try_send`](Self::try_send). On a bounded channel it first waits for an empty node if every node of this sender
+    /// holds a job the receiver has not taken yet.
     pub fn send(&mut self, mut value: T) -> Result<(), T> {
         // BRANCH: one try is the common case; the backoff is only built when the bounded channel is full
         match self.try_send(value) {
@@ -1037,7 +1193,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
         }
         let backoff = Backoff::new();
         loop {
-            backoff.snooze();
+            snooze(&backoff);
             match self.try_send(value) {
                 // BRANCH: an empty node came home
                 Ok(()) => return Ok(()),
@@ -1050,10 +1206,21 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
     }
 
     /// Submits `value` without waiting. Fails with `Full` on a bounded channel whose nodes are all in flight, or when the
-    /// channel's memory has no room for another node.
+    /// channel's memory has no room for another node, and with `Closed` if the receiver is gone.
+    ///
+    /// `Ok` means that the receiver takes the value or, if it is being dropped, drops it: once this call and the
+    /// receiver's drop have both returned, the value was received or dropped, even while this sender lives. (`Ok` does
+    /// not mean that the value was received, and a value's `Drop` that panics leaks others, see "Closing" in the
+    /// [module docs](crate::treiber_channel).) An error hands the value back, and the channel never drops it. A value
+    /// that is sent while no receiver was ever taken waits for one, or for the last handle of the channel to be
+    /// dropped.
+    ///
+    /// The send that finds the receiver asleep wakes it ([`GkWaker::unpark`], or the task's waker), on this thread. If
+    /// that panics, the panic leaves this call, but the value was sent, and the channel goes on working.
     #[inline(always)]
     pub fn try_send(&mut self, value: T) -> Result<(), GkTrySendError<T>> {
-        // BRANCH: the receiver is gone
+        // BRANCH: the receiver is gone. This only saves work: a receiver dropped after this look closes the outbox, and
+        // `submit` finds that out.
         if self.shared.closed.load(Ordering::Relaxed) {
             return Err(GkTrySendError::Closed(value));
         }
@@ -1071,14 +1238,35 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
             }
         };
         // Safety: the node is ours and its payload is uninitialised; the channel lives at least as long as this sender.
-        unsafe {
+        let replaced = unsafe {
             (*node).payload.write(value);
             let outbox = &(*self.channel).outbox;
-            // BRANCH: the push replaced the parked marker, once per sleep of the receiver
-            if submit(&outbox.head, node) {
-                self.shared.wake_parked();
-            }
+            submit(&outbox.head, node)
+        };
+        // BRANCH: the push replaced the parked marker, once per sleep of the receiver, or it was refused
+        if is_state(replaced) {
+            return self.submitted_to_state(replaced, node);
         }
+        Ok(())
+    }
+
+    /// The rest of a send whose outbox was in `state`: parked (`node` was pushed, and the receiver may be asleep) or
+    /// closed (it was not, and stays ours).
+    #[cold]
+    fn submitted_to_state(&mut self, state: *mut GkJobNode<T, M>, node: *mut GkJobNode<T, M>) -> Result<(), GkTrySendError<T>> {
+        // BRANCH: the receiver is gone, so take the value back out and keep the node
+        if state == closed() {
+            // Safety: the node was not published. It is ours and holds the payload, which is read once here; its place
+            // is uninitialised from now on, as in every local node.
+            let value = unsafe {
+                (*node).next.store(self.local, Ordering::Relaxed);
+                (*node).payload.assume_init_read()
+            };
+            self.local = node;
+            return Err(GkTrySendError::Closed(value));
+        }
+        // Safety: the cell is this sender's own.
+        unsafe { self.shared.wake.wake(&mut self.cell) };
         Ok(())
     }
 
@@ -1248,18 +1436,11 @@ impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkSender<T, W, M> {
         // Closing the inbox: from now on a returning batch sees `orphan()` and releases counts instead.
         // Safety: the channel is valid; this sender is its owner, so the swapped chain is ours.
         home += unsafe { count_chain((*channel).inbox.swap(orphan(), Ordering::AcqRel)) };
-        // Release: a receiver that sees the flag also sees every push before it.
+        // Release: a receiver that sees the flag also sees every push before it. What is left in the outbox is the
+        // receiver's, also if it is being dropped: it knows this channel until it has taken the last jobs.
         // Safety: the channel is valid.
         let outbox = unsafe { &(*channel).outbox };
         outbox.gone.store(true, Ordering::Release);
-        // If the receiver is gone nobody takes the outbox: drop its jobs here. They see `orphan()` and release counts.
-        // The fences pair with the receiver's: either it sees our last push, or we see `closed`.
-        fence(Ordering::SeqCst);
-        // BRANCH: the receiver is gone, so the outbox would never be taken
-        if self.shared.closed.load(Ordering::Relaxed) {
-            // Safety: the channel is valid; this sender is its owner.
-            unsafe { drain_outbox(channel) };
-        }
         // Nodes away from home each owe one count, and so does the receiver's registration.
         let owed = (self.allocated - home) as isize + 1;
         // Safety: the channel is valid until the count reaches zero.
@@ -1269,9 +1450,17 @@ impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkSender<T, W, M> {
             // Safety: nothing else can reach the channel.
             unsafe { free_channel(channel) };
         }
-        // Let the receiver notice the disconnect. SeqCst: `wake_if_parked` relies on a SeqCst publish before it.
-        self.shared.senders.fetch_sub(1, Ordering::SeqCst);
-        self.shared.wake_if_parked();
+        // Let the receiver notice the disconnect. Release: whoever sees zero also sees every sender's last push. The
+        // fence in `wake` orders this against the receiver's last look before it sleeps.
+        self.shared.senders.fetch_sub(1, Ordering::Release);
+        // The wake-up may panic; give the cell back first.
+        let mut panics = GkFirstPanic::default();
+        // Safety: the cell is this sender's own.
+        panics.run(|| unsafe { self.shared.wake.wake(&mut self.cell) });
+        // Safety: the cell in our hands came from `alloc_value` (every cell of the channel did), nobody else can reach
+        // it, and it is not used again.
+        unsafe { free_value(&self.shared.memory, self.cell.as_ptr()) };
+        panics.resume();
     }
 }
 
@@ -1297,6 +1486,9 @@ impl<T, M: GkChannelMemory> GkReturnBatch<T, M> {
 /// Blocking receive ([`recv`](Self::recv), [`recv_timeout`](Self::recv_timeout)) sleeps with the waker `W`. With a
 /// [`GkAsyncWaker`] such as [`GkTaskWaker`](crate::GkTaskWaker), [`poll_recv`](Self::poll_recv) and
 /// [`recv_async`](Self::recv_async) receive from async code on any executor.
+///
+/// Dropping it closes the channel, for good, and drops every value that was sent and not received. Sends that overlap
+/// the drop either have their value dropped by it or hand it back (see "Closing" in the [module docs](self)).
 pub struct GkReceiver<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeapMemory> {
     /// The jobs of the one outbox taken last, not handed out yet: `head` is next. A poll runs only once it is empty.
     head: *mut GkJobNode<T, M>,
@@ -1319,7 +1511,10 @@ pub struct GkReceiver<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeap
     /// `lifo` only: grows while the chains stay short (the receiver is caught up with the producers) and paces the next
     /// take so a batch can build up; reset by a long chain or an idle lap.
     pace: Backoff,
-    /// `poll_recv` returned `Pending` with the waker still published; taken back on the next receive.
+    /// The receiver's own task cell; `None` only while it is published (see [`wake_slot`]).
+    cell: Option<NonNull<GkTaskCell>>,
+    /// Something is published in the wake slot: `poll_recv` returned `Pending`, or a waker's `park` panicked. Taken
+    /// back by the next receive that may sleep, and by the drop.
     published: bool,
     return_batch: usize,
     spin_polls: usize,
@@ -1327,18 +1522,23 @@ pub struct GkReceiver<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeap
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
-// Safety: the receiver moves as a whole; the raw pointers are thread channels and nodes it owns or that are safe to
-// use from any thread.
+// Safety: the receiver moves as a whole; the raw pointers are thread channels, nodes and a task cell (as for the sender)
+// that it owns or that are safe to use from any thread.
 unsafe impl<T: Send, W: GkWaker, M: GkChannelMemory> Send for GkReceiver<T, W, M> {}
 
 impl<T: Send, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
     /// Waits for the next job and takes ownership of its value. Fails with `DISCONNECTED` once every sender is gone
     /// and nothing is left.
+    ///
+    /// It sleeps with [`GkWaker::park`]. While a sender is still inside [`GkWaker::unpark`] from an earlier sleep, the
+    /// waker can't be prepared for a new one: until it returns, or panics, this call looks for jobs and the disconnect
+    /// in a loop (spinning, then yielding) instead of sleeping.
     pub fn recv(&mut self) -> Result<T, GkTreiberChannelError> {
         self.recv_until(None)
     }
 
-    /// Like [`recv`](Self::recv) but gives up with `TIMEOUT` after `timeout`.
+    /// Like [`recv`](Self::recv) but gives up with `TIMEOUT` after `timeout`, also while it can't sleep. (A custom
+    /// [`GkWaker::park`] must keep to the timeout it is given.)
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<T, GkTreiberChannelError> {
         self.recv_until(Some(Instant::now() + timeout))
     }
@@ -1359,6 +1559,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
 
     fn recv_until(&mut self, deadline: Option<Instant>) -> Result<T, GkTreiberChannelError> {
         self.unpublish();
+        let hook_wait = Backoff::new();
         loop {
             // BRANCH: a job is ready
             if let Some(value) = self.pop() {
@@ -1396,55 +1597,39 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
                 return Err(GkTreiberChannelError::TIMEOUT);
             }
             // Park: publish the waker, then mark the outboxes, so a producer either sees the waker or we see its job.
-            // BRANCH: jobs arrived while waiting for the waker to come back
-            let Some(waker) = self.announce(W::prepare) else {
+            // BRANCH: a producer is still inside `unpark`, so the waker can't be prepared and we can't park; look at
+            // everything again
+            if !self.shared.wake.announce_hook(W::prepare) {
+                snooze(&hook_wait);
                 continue;
-            };
-            fence(Ordering::SeqCst);
+            }
+            self.published = true;
+            hook_wait.reset();
             // BRANCH: a job or a disconnect arrived while announcing
             if self.mark_parked() || self.shared.senders.load(Ordering::Acquire) == 0 {
-                self.retract();
+                self.unpublish();
                 continue;
             }
             let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            // Safety: the waker lives as long as the shared state; only this receiver changes it, and it is not
-            // changing it now. A producer may be calling `unpark` on it at the same time, which `&self` allows.
-            unsafe { (*waker).park(timeout) };
-            self.retract();
+            // Safety: the hook lives as long as the shared state, and nobody changes it until we announce it again. A
+            // producer may be calling `unpark` on it at the same time, which `&self` allows. If `park` panics, the next
+            // receive, or the drop, takes the publication back.
+            unsafe { (*self.shared.wake.hook()).park(timeout) };
+            self.unpublish();
         }
-    }
-
-    /// Publishes the receiver's waker after `prepare` updated it. Returns `None`, without publishing, if jobs arrived
-    /// while the waker was still with the producer that last woke us.
-    #[cold]
-    fn announce(&mut self, prepare: impl FnOnce(&mut W)) -> Option<*mut W> {
-        let backoff = Backoff::new();
-        let waker = loop {
-            // Acquire pairs with `stash`: the producer that held the waker is done with it.
-            let waker = self.shared.spare.swap(ptr::null_mut(), Ordering::Acquire);
-            // BRANCH: the waker is home, which is almost always
-            if !waker.is_null() {
-                break waker;
-            }
-            // The producer that claimed it is between its unpark and `stash`; look for jobs while it finishes.
-            // BRANCH: jobs arrived, no need to park
-            if self.poll() {
-                return None;
-            }
-            backoff.snooze();
-        };
-        // Safety: the swap gave this receiver the only pointer to the waker.
-        prepare(unsafe { &mut *waker });
-        // SeqCst: part of the disconnect handshake (see `GkShared::wake_if_parked`); the job handshake relies on the
-        // caller's fence that follows (see `GkShared::wake_parked`).
-        self.shared.waiter.store(waker, Ordering::SeqCst);
-        Some(waker)
     }
 }
 
 impl<T: Send, W: GkAsyncWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
     /// Async receive: the next value, `Pending` (waking the task of `cx` when a sender pushes) if there is none yet, or
-    /// `DISCONNECTED` once every sender is gone and nothing is left. Never blocks the thread.
+    /// `DISCONNECTED` once every sender is gone and nothing is left.
+    ///
+    /// Never blocks the thread and never waits for another one, whatever the senders are doing. A sender may still be
+    /// waking the task of an earlier poll, inside [`GkWaker::unpark`], for any time, or it may have panicked there. This
+    /// call returns all the same, and the next send wakes the task of `cx`, not an earlier one. While that `unpark` is
+    /// still running, the channel can't call [`GkAsyncWaker::register`], so it keeps a clone of the task's waker and
+    /// the next sender wakes the task directly, without `unpark`. Neither way allocates (apart from what cloning a
+    /// [`Waker`](std::task::Waker) does).
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, GkTreiberChannelError>> {
         self.unpublish();
         loop {
@@ -1465,17 +1650,17 @@ impl<T: Send, W: GkAsyncWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
                 return Poll::Ready(Err(GkTreiberChannelError::DISCONNECTED));
             }
             // Register the task, publish, mark the outboxes: a producer either sees the waker or we see its job.
-            // BRANCH: jobs arrived while waiting for the waker to come back
-            if self.announce(|waker| waker.register(cx.waker())).is_none() {
-                continue;
-            }
-            fence(Ordering::SeqCst);
-            // BRANCH: a job or a disconnect arrived while registering
-            if self.mark_parked() || self.shared.senders.load(Ordering::Acquire) == 0 {
-                self.retract();
-                continue;
+            // BRANCH: a producer is still inside `unpark` and may use the hook for any time, so publish the task itself
+            if !self.shared.wake.announce_hook(|hook| hook.register(cx.waker())) {
+                // Safety: nothing is published, so the cell is the receiver's own.
+                unsafe { self.shared.wake.announce_task(&mut self.cell, cx.waker()) };
             }
             self.published = true;
+            // BRANCH: a job or a disconnect arrived while registering
+            if self.mark_parked() || self.shared.senders.load(Ordering::Acquire) == 0 {
+                self.unpublish();
+                continue;
+            }
             return Poll::Pending;
         }
     }
@@ -1500,24 +1685,22 @@ impl<T: Send, W: GkAsyncWaker, M: GkChannelMemory> Future for GkRecvFuture<'_, T
 }
 
 impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
-    /// Takes the waker back if no producer claimed it. If one did, its wakeup already happened (or is in flight).
-    #[cold]
-    fn retract(&self) {
-        let waker = self.shared.waiter.swap(ptr::null_mut(), Ordering::Acquire);
-        // BRANCH: nobody claimed it, so keep it for the next park
-        if !waker.is_null() {
-            self.shared.stash(waker);
+    /// Takes back what is published, if a sender has not claimed it. If one has, its wake-up already happened (or is in
+    /// flight).
+    #[inline(always)]
+    fn unpublish(&mut self) {
+        // BRANCH: after a sleep that was announced
+        if self.published {
+            self.retract();
         }
     }
 
-    /// Takes back a waker left published by a `Pending` `poll_recv`.
-    #[inline(always)]
-    fn unpublish(&mut self) {
-        // BRANCH: only after `poll_recv` returned `Pending`
-        if self.published {
-            self.published = false;
-            self.retract();
-        }
+    #[cold]
+    fn retract(&mut self) {
+        self.published = false;
+        // Safety: `cell` is the one the task was announced with, if it was. Dropping the returned task runs user code,
+        // after everything here is done.
+        drop(unsafe { self.shared.wake.retract(&mut self.cell) });
     }
 }
 
@@ -1633,9 +1816,10 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
     }
 
     /// Marks every empty outbox parked, before sleeping: the next push into it wakes the receiver. Call after publishing
-    /// the waker and a `SeqCst` fence, right after a `poll` that found nothing. Returns true, without sleeping, if an
-    /// outbox holds jobs. An outbox that is still parked from an earlier sleep is left as it is (its owner has not
-    /// pushed since), so idle senders cost nothing here; only those that pushed since the last sleep take a CAS.
+    /// the waker (which ends with a `SeqCst` fence), right after a `poll` that found nothing. Returns true if an outbox
+    /// holds jobs: the receiver must not sleep. An outbox that is still parked from an earlier sleep is left as it is
+    /// (its owner has not pushed since), so idle senders cost nothing here; only those that pushed since the last sleep
+    /// take a CAS.
     #[cold]
     fn mark_parked(&mut self) -> bool {
         // The lap is over (a false `poll`), so the private list can change at its front.
@@ -1649,7 +1833,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
             let outbox = unsafe { &(*channel).outbox };
             let head = &outbox.head;
             let current = head.load(Ordering::Relaxed);
-            // Relaxed: the fences order the marking against the pushes (see `GkShared::wake_parked`).
+            // Relaxed: the fences order the marking against the pushes (see `wake_slot`).
             // BRANCH: an empty outbox, marked unless a push lands first; a parked one is skipped; jobs stop the sleep
             if current.is_null() {
                 if head.compare_exchange(ptr::null_mut(), parked(), Ordering::Relaxed, Ordering::Relaxed).is_err() {
@@ -1668,12 +1852,20 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
     #[inline]
     fn absorb_registry(&mut self) {
         // BRANCH: nothing new is the common case, and costs one load
-        if self.shared.registry.is_empty() {
+        if !self.shared.registry.load(Ordering::Relaxed).is_null() {
+            self.absorb(ptr::null_mut());
+        }
+    }
+
+    /// Takes the registry, leaves `replacement` there, and moves what it held to the front of the private list.
+    fn absorb(&mut self, replacement: *mut GkThreadChannel<T, M>) {
+        let fresh = self.shared.take_registry(replacement);
+        // BRANCH: only the receiver's drop takes it without looking first
+        if fresh.is_null() {
             return;
         }
-        let fresh = self.shared.registry.reap_all().into_inner();
         let mut last = fresh;
-        // Safety: the reaped chain is non-empty, valid and owned by this receiver now.
+        // Safety: the taken chain is non-empty, valid and owned by this receiver now.
         unsafe {
             loop {
                 let next = (*last).registry_next.load(Ordering::Relaxed);
@@ -1690,23 +1882,33 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
 }
 
 impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkReceiver<T, W, M> {
+    /// Drops every value that was sent and not received. From then on sends hand their values back. If a value's `Drop`
+    /// panics, the rest of its chain is leaked, every outbox is still closed and the other chains are still dropped.
+    /// Then the first panic goes on.
     fn drop(&mut self) {
-        // A task waker left published by `poll_recv` must not be woken for a receiver that is gone.
-        self.unpublish();
-        // Senders now refuse new jobs. The fence pairs with the one in `GkSender::drop`.
-        self.shared.closed.store(true, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        // One step per chain: only this drop ever takes a job again, so a panic must not skip the other outboxes.
+        let mut panics = GkFirstPanic::default();
+        // Senders refuse new jobs from now on, also in the code of a value's `Drop` below. Relaxed: only a hint for
+        // other threads; closing the registry and the outboxes decides.
+        self.shared.closed.store(true, Ordering::Relaxed);
+        // A task left published by `poll_recv` must not be woken for a receiver that is gone.
+        panics.run(|| self.unpublish());
         // Values taken but not handed out are dropped here; their nodes go home (the last pop flushes the batch).
-        while self.pop().is_some() {}
-        // Absorb what was registered meanwhile, then retire every thread channel.
-        self.absorb_registry();
-        let mut channel = self.channels;
-        self.channels = ptr::null_mut();
+        panics.run(|| while self.pop().is_some() {});
+        // Close the registry: a new sender is either in the list now or refused. Then retire every thread channel.
+        self.absorb(closed());
+        let mut channel = std::mem::replace(&mut self.channels, ptr::null_mut());
         while !channel.is_null() {
-            // Safety: each registered channel is retired exactly once; read the link before releasing it.
+            // Safety: each registered channel is retired exactly once, by the receiver; read the link before releasing it.
             let next = unsafe { (*channel).registry_next.load(Ordering::Relaxed) };
-            unsafe { retire(channel) };
+            panics.run(|| unsafe { retire(channel) });
             channel = next;
         }
+        if let Some(cell) = self.cell.take() {
+            // Safety: nothing is published, so the cell is the receiver's own. It came from `alloc_value` (every cell of
+            // the channel did), nobody else can reach it, and it is not used again.
+            unsafe { free_value(&self.shared.memory, cell.as_ptr()) };
+        }
+        panics.resume();
     }
 }
