@@ -26,6 +26,13 @@ Rules of thumb:
   Use the intrusive stacks.
 - Never pop nodes one at a time from a shared stack: every type here takes the **whole** chain at once. That is
   what makes them ABA-free without hazard pointers, epochs or tagged pointers.
+- Walk a reaped chain with `TreiberStackIterator`, or run `TreiberNode::reverse_in_place` over it first (the recipes
+  below do). A link is good for its address only: the head a push copied into it may have been freed, and another
+  node pushed at the same address, before the push's compare-and-swap. Those two make each pointer again from its
+  address; after `reverse_in_place` every link is an ordinary pointer, and any walk is fine. Don't write a loop that
+  loads `next` itself straight after a reap (newest first): in that race it is undefined behaviour by the language's
+  rules. (It passes Miri, because the pushes also make their links from addresses, and Miri decides what such a
+  pointer may reach at each use. That is a second line of defence, not a licence.)
 
 ## Intrusive nodes: `TreiberNode`
 
@@ -58,7 +65,8 @@ impl TreiberNode for Job {
 - A node may be in **one** stack/queue at a time. Pushing it again before it is taken back corrupts both chains.
 - Write the payload **before** pushing, with plain stores. The push publishes it (`Release`); the reap makes it
   visible (`Acquire`). Do not write to a node after pushing it.
-- After a reap the chain is yours alone: walk it with no further synchronisation.
+- After a reap the chain is yours alone: walk it with no further synchronisation, through `TreiberStackIterator` or
+  after `reverse_in_place` (see the rules of thumb above).
 
 ## Recipes
 
@@ -238,9 +246,20 @@ t.join().unwrap();
 
 - `send` returns the value back (`Err(value)`) if the receiver is gone. `recv` fails with `DISCONNECTED` once every
   sender is gone and nothing is left.
+- `Ok` from a send means received **or dropped**, not received. If the receiver is dropped, every value whose send
+  returned `Ok` is dropped by the time that send and the receiver's drop have both returned, even while its sender
+  lives (so a reply handle inside it is released). Values that are refused come back untouched. Don't let a value's
+  `Drop` panic: the rest of its chain (values taken together from one sender) is then leaked, never dropped.
 - For async receivers use `GkTreiberChannel<T, GkTaskWaker>` and `rx.recv_async().await` (or `poll_recv`).
+- The send that wakes the receiver runs `GkWaker::unpark` (for `GkTaskWaker`, the executor's `wake()`) on the sender's
+  thread. It may take long or panic: `poll_recv` never waits for it, and the channel works afterwards. A panic leaves
+  the send (its value **was** sent: don't send it again) or the sender's drop.
+- Writing a `GkWaker`: `prepare`, `register` and `park` never overlap each other, and `prepare` and `register` never
+  overlap an `unpark`. A `GkAsyncWaker::unpark` must do nothing but wake the registered task: while one `unpark` runs,
+  the channel wakes the task of a newer poll directly, without `register` or `unpark`.
 - `GkRegionMemory` lets a channel allocate from memory you mapped yourself (huge pages, shared mappings). It takes a
-  small spin lock, but only on slow paths (creating senders, overflow nodes).
+  small spin lock, but only on slow paths: creating and freeing a sender's memory, and overflow nodes. A receive
+  that frees a dropped sender's memory, `poll_recv` included, takes that lock too.
 
 ### Worker pools: `GkTreiberMpmc`
 
@@ -270,6 +289,7 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
 | Allocation matches `drop_node` / `release` (Box by default) | wrong deallocator, UB |
 | Nodes still queued when a stack/iterator/queue is dropped are freed with `drop_node`: make it correct for your nodes (refcounted objects must decrement, not `Box::from_raw`), or drain first | double free or leak |
 | `TreiberStackIterator::from_head` only on a chain you own (reaped, or from `into_remaining`) | data race |
+| Follow a freshly reaped chain with `TreiberStackIterator` or after `reverse_in_place`, not with your own `next` loop | a link may be a copy of a pointer to a freed node (use after free by the language's rules) |
 | Clear a level-triggered signal *before* `try_park` | lost wake-up, consumer sleeps forever |
 | Never rely on `is_empty`, `is_parked`, `len` for correctness | they are `Relaxed` hints: use `reap` to see data |
 | `unsafe` calls need a `// SAFETY:` comment stating which of the above holds | review cannot check your reasoning |
@@ -281,7 +301,9 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
 | push / `push_chain` / `try_push` (all stacks and queues) | lock-free (CAS retry loop under contention) |
 | `reap`, `reap_all`, `try_park`, `release` | wait-free |
 | `GkTreiberChannel::send` (unbounded) | lock-free; a bounded channel waits only when all of the sender's nodes are in flight |
-| `GkTreiberChannel::recv` | blocks (by design) through its `GkWaker`; `try_recv` never blocks |
+| `GkTreiberChannel::recv`, `recv_timeout` | block (by design) through their `GkWaker`; while a sender is still inside `unpark`, they spin and yield instead, and still see jobs, the disconnect and the deadline. `try_recv` never blocks |
+| `GkTreiberChannel::poll_recv`, `recv_async` | never wait for a sender's wake-up, also while it is inside `unpark` or after it panicked there; no allocation besides the clone of the task's `Waker`. With `GkRegionMemory`, freeing a dropped sender's memory takes the region's spin lock, which a sender holds briefly while it is created, grows or is dropped |
+| dropping the receiver | takes each list with one swap and never waits for a sender's send or wake-up; runs the `Drop` of the values it did not hand out. It frees memory too, so with `GkRegionMemory` it takes the same spin lock |
 | `GkTreiberMpmc` push / `try_reap` | never wait, never allocate |
 | `GkRegionMemory` allocation | spin lock, slow paths only |
 
@@ -289,6 +311,9 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
 
 - **Miri** (UB, data races, leaks) on small workloads: `cargo +nightly miri test`. Shrink thread and item counts under
   `cfg(miri)`, as this crate's own tests do. Use `MIRIFLAGS="-Zmiri-many-seeds=0..8"` to try more schedules.
+  Don't set `-Zmiri-strict-provenance` for code that runs the stacks, the parking types, `GkTreiberMpmc` or
+  `GkTreiberChannel`: they make the pointers of their links again from exposed addresses, which that flag refuses.
+  `-Zmiri-permissive-provenance` silences Miri's warning about it.
 - **loom** for your own consumer protocol: build with `RUSTFLAGS="--cfg gk_loom"`. That switches this crate's parking
   types to loom atomics (and pulls in `loom`), so loom explores their interleavings together with yours. Use
   `loom::sync`/`loom::thread`/`loom::cell::UnsafeCell` in the model and put payloads in a loom `UnsafeCell` so missing
@@ -307,11 +332,29 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
   - `just test`, `just loom`, `just doc`, `just msrv` (needs the 1.85 toolchain), `just publish-dry`, `just bench-rust`.
   - `just miri` (nightly) is kept out of `verify` because it is slow; run it when you touch the atomic protocols.
   - `just verify` is the single gate before declaring work done: `check test loom doc msrv publish-dry`. Run `just miri`
-    as well for changes to the parking, publish or iterator code.
+    as well for changes to the stack, parking, publish, iterator, MPMC or channel code. Its suites take your
+    `MIRIFLAGS`, for example `-Zmiri-many-seeds=0..4` (not `-Zmiri-strict-provenance`: see above); its last line, the
+    forced interleavings, sets its own and fails if no test ran.
   - Recipes set `RUSTC_WRAPPER=sccache` and `mold` only when installed; loom and miri use their own `CARGO_TARGET_DIR`.
 
 - New atomic protocol code: put a loom model in `tests/` and, if it needs loom atomics inside the crate, import them
-  through the `cfg(gk_loom)` switch (as `src/treiber_parking.rs` does), never `cfg(loom)` (dependencies react to it).
+  through the `cfg(gk_loom)` switch (as `src/treiber_parking.rs` and `src/treiber_channel` do), never `cfg(loom)`
+  (dependencies react to it). Then the models run the code that ships (`tests/loom_channel.rs`); a copy of the
+  protocol is only for variants that must fail (`tests/loom_channel_park.rs`).
+- `GkTreiberChannel`'s wakers are shared as `src/treiber_channel/wake_slot.rs` describes. Read its ownership table
+  before you change anything there. User code (`unpark`, `register`, `wake`, a value's `Drop`) may take any time, panic
+  or come back into the channel: never call it half-way through a state change, and never wait for it in `poll_recv`.
+- Use `SeqCst` fences, not `SeqCst` accesses, for a store-then-load handshake: loom treats the accesses as `AcqRel`.
+- A push that writes the loaded head into a link and then swaps the head with a compare-and-swap leaves a link that
+  is good for its address only, whenever a second thread can also push there and nodes are freed: expose the node
+  that becomes the head (`treiber_stack::expose`) and make the link again where it is followed
+  (`treiber_stack::remade`). After a compare-and-swap that claims a pointer, use the pointer it returns, not the one
+  loaded before. Loom can't see either fault; add a forced interleaving to `src/reused_address_tests.rs` (a pause
+  between the load and the swap, the address freed and reused meanwhile), which `just miri` runs (the module is
+  compiled under Miri only). Give its nodes the alignment the others there have, so Miri hands the freed address out
+  again, and show that it fails without the fix. Call `treiber_stack::reverse_chain`, not the trait's
+  `reverse_in_place`, which a node type can override.
+- The auto traits of the public types are pinned in `tests/auto_traits.rs`. A private field can change them.
 - Every public item has a doc comment; every `unsafe fn` has `# Safety`; every `unsafe` block says why it holds.
 - Record changes in `CHANGELOG.md` under the next version; bump `version` in `Cargo.toml` and the README's install
   line together.

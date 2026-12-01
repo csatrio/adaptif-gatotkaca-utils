@@ -50,6 +50,11 @@ pub use treiber_channel::{
 pub use treiber_parking::{GkParkingQueue, GkParkingStack, GkQueueFull};
 pub use treiber_stack::{GkTreiberPtr, GkTreiberStackIterator, TreiberNode, TreiberQueue, TreiberStackIterator};
 
+// Forced interleavings over a freed and reused address, which need pauses inside the pushes and the slot claim. Only
+// Miri can see what they are about, and only it hands a freed address out again when told to, so they exist only there.
+#[cfg(all(test, miri, not(gk_loom)))]
+mod reused_address_tests;
+
 // Compile and run the README examples as part of `cargo test`.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

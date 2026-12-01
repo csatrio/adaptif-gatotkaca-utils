@@ -356,8 +356,10 @@ impl Default for GkTreiberChannelConfig {
 // ==== Memory Helpers ====
 
 /// Moves `value` into memory from `memory`. `None` (and `value` dropped) if the memory is exhausted; never panics.
+/// `X` is never zero-sized: the memory is not asked for zero bytes.
 #[inline]
 fn alloc_value<X, M: GkChannelMemory>(memory: &M, value: X) -> Option<*mut X> {
+    const { assert!(size_of::<X>() != 0, "the channel's memory is never asked for zero bytes") };
     let ptr = memory.allocate(Layout::new::<X>())?.as_ptr().cast::<X>();
     // Safety: fresh memory for one `X`.
     unsafe { ptr.write(value) };
@@ -367,13 +369,17 @@ fn alloc_value<X, M: GkChannelMemory>(memory: &M, value: X) -> Option<*mut X> {
 /// Drops the value at `ptr` and gives its memory back.
 ///
 /// # Safety
-/// `ptr` must come from [`alloc_value`] on a clone of `memory`, hold a live value and not be used again.
+/// `ptr` must hold a live value and not be used again. Its memory must come from a clone of `memory` with the layout of
+/// `X` ([`alloc_value`] does that), or, for a zero-sized `X`, be any aligned address: no memory is given back then.
 #[inline]
 unsafe fn free_value<X, M: GkChannelMemory>(memory: &M, ptr: *mut X) {
     // Safety: forwarded from this function's contract.
     unsafe {
         ptr::drop_in_place(ptr);
-        memory.deallocate(NonNull::new_unchecked(ptr.cast()), Layout::new::<X>());
+        // BRANCH: a zero-sized value took no memory (see `receiver_with_waker`)
+        if size_of::<X>() != 0 {
+            memory.deallocate(NonNull::new_unchecked(ptr.cast()), Layout::new::<X>());
+        }
     }
 }
 
@@ -875,7 +881,8 @@ impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkShared<T, W, M> {
         let hook = self.wake.hook();
         // BRANCH: the receiver was taken
         if !hook.is_null() {
-            // Safety: nothing else can reach the shared state any more; the hook came from `alloc_value`.
+            // Safety: nothing else can reach the shared state any more; `receiver_with_waker` allocated the hook with the
+            // waker's layout (or, for a zero-sized waker, took no memory).
             unsafe { free_value(&self.memory, hook) };
         }
         // The receiver's drop retires every channel and closes the registry. This is for a channel whose receiver was
@@ -1122,11 +1129,17 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
         if self.shared.receiver_taken.swap(true, Ordering::AcqRel) {
             return Err(GkTreiberChannelError::RECEIVER_TAKEN);
         }
-        // Everything the receiver sleeps with, for its whole life, so sleeping never allocates. The cell first: only the
-        // waker has to be dropped when there is no room for it, which `alloc_value` does.
+        // Everything the receiver sleeps with, for its whole life, so sleeping never allocates. The waker moves into its
+        // block only once there is one: after a failure it is dropped as this call returns, when everything is undone, so
+        // a drop that panics leaves nothing behind.
         let memory = &self.shared.memory;
         let cell = alloc_value(memory, GkTaskCell::new());
-        let hook = cell.and_then(|_| alloc_value(memory, waker));
+        let hook = cell.and_then(|_| match Layout::new::<W>() {
+            // BRANCH: a zero-sized waker takes no memory, and the memory is never asked for zero bytes; any aligned
+            // address holds it. `free_value` skips the memory for it in the same way.
+            layout if layout.size() == 0 => Some(NonNull::<W>::dangling().cast()),
+            layout => memory.allocate(layout),
+        });
         let (Some(cell), Some(hook)) = (cell, hook) else {
             if let Some(cell) = cell {
                 // Safety: the cell was just allocated and nothing else knows it.
@@ -1135,8 +1148,12 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
             self.shared.receiver_taken.store(false, Ordering::Release);
             return Err(GkTreiberChannelError::OUT_OF_MEMORY);
         };
-        // Safety: the hook is fresh, and freed only when the shared state is dropped.
-        unsafe { self.shared.wake.set_hook(hook) };
+        let hook = hook.as_ptr().cast::<W>();
+        // Safety: fresh memory for one `W`. The hook is then freed only when the shared state is dropped.
+        unsafe {
+            hook.write(waker);
+            self.shared.wake.set_hook(hook);
+        }
         let config = self.shared.config;
         Ok(GkReceiver {
             head: ptr::null_mut(),
@@ -1624,12 +1641,17 @@ impl<T: Send, W: GkAsyncWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
     /// Async receive: the next value, `Pending` (waking the task of `cx` when a sender pushes) if there is none yet, or
     /// `DISCONNECTED` once every sender is gone and nothing is left.
     ///
-    /// Never blocks the thread and never waits for another one, whatever the senders are doing. A sender may still be
-    /// waking the task of an earlier poll, inside [`GkWaker::unpark`], for any time, or it may have panicked there. This
+    /// Never blocks the thread and never waits for a sender's wake-up, whatever the senders are doing. A sender may still
+    /// be waking the task of an earlier poll, inside [`GkWaker::unpark`], for any time, or it may have panicked there. This
     /// call returns all the same, and the next send wakes the task of `cx`, not an earlier one. While that `unpark` is
     /// still running, the channel can't call [`GkAsyncWaker::register`], so it keeps a clone of the task's waker and
     /// the next sender wakes the task directly, without `unpark`. Neither way allocates (apart from what cloning a
     /// [`Waker`](std::task::Waker) does).
+    ///
+    /// The one wait left is the memory's own. A poll can give the memory of a dropped sender back, through
+    /// [`GkChannelMemory::deallocate`]. [`GkRegionMemory`](crate::GkRegionMemory) takes the region's spin lock for that,
+    /// and a sender holds the same lock, for a few instructions, while it is created, grows or is dropped: if it is
+    /// descheduled just there, the poll spins until it runs again. The heap memory has no such lock of its own.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, GkTreiberChannelError>> {
         self.unpublish();
         loop {
@@ -1807,7 +1829,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
             // BRANCH: this sender had jobs; they become the current chain
             if !taken.is_null() {
                 // BRANCH: lifo hands the chain out as it is (newest first); otherwise reverse it to oldest first
-                self.head = if self.lifo { taken } else { GkJobNode::reverse_in_place(taken).0 };
+                self.head = if self.lifo { taken } else { crate::treiber_stack::reverse_chain(taken).0 };
                 // The return batch starts at the chain's head (nothing is pending from the previous chain).
                 self.returns = GkReturnBatch { channel, first: self.head, count: 0 };
                 return true;

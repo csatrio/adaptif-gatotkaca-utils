@@ -56,11 +56,24 @@ use std::{
 
 fn check(model: impl Fn() + Send + Sync + 'static) {
     let mut builder = loom::model::Builder::new();
+    // Loom reads these from the environment, and a run that one of them cuts short passes.
+    builder.max_permutations = None;
+    builder.max_duration = None;
+    builder.checkpoint_file = None;
+    // `LOOM_MAX_PREEMPTIONS` is the one limit still taken from the environment (to try a deeper bound). Below 3 it
+    // explores less than this gate is meant to: leave it unset for `just loom`.
     if builder.preemption_bound.is_none() {
         builder.preemption_bound = Some(3);
     }
     builder.max_branches = 10_000;
-    builder.check(model);
+    // Counted with `std` types, which outlive the closure: a model that explores one schedule shows nothing.
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    builder.check(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        model()
+    });
+    assert!(runs.load(std::sync::atomic::Ordering::Relaxed) > 1, "the model explored one schedule only, so it shows nothing");
 }
 
 /// A flag to wait for. Any number of threads may set it, one waits.

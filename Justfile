@@ -21,14 +21,17 @@ test:
 loom:
     CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg gk_loom" cargo test --release --test loom_parking --test loom_channel_park --test loom_channel
 
-# Miri (nightly) on the Treiber and channel suites: UB, data races, leaks. Shrink workloads under cfg(miri), not here.
+# Miri (nightly) on the Treiber, MPMC and channel suites: UB, data races, leaks. Shrink workloads under cfg(miri), not here.
 miri:
-    CARGO_TARGET_DIR=target/miri cargo +nightly miri test --test treiber_parking --test treiber_publish --test treiber_iterator
-    CARGO_TARGET_DIR=target/miri cargo +nightly miri test --test treiber_channel_progress --test treiber_channel --test treiber_channel_hooks --test treiber_channel_leak
+    CARGO_TARGET_DIR=target/miri cargo +nightly miri test --lib --test treiber_parking --test treiber_publish --test treiber_iterator --test treiber_mpmc
+    CARGO_TARGET_DIR=target/miri cargo +nightly miri test --test treiber_channel_progress --test treiber_channel --test treiber_channel_hooks --test treiber_channel_leak --test treiber_channel_layout
+    # A zero-sized waker in a release build, where no debug assertion stops a request for zero bytes before the allocator.
+    CARGO_TARGET_DIR=target/miri cargo +nightly miri test --release --test treiber_channel_layout
     # Forced interleavings whose faults show only where a freed address is handed out again, so Miri is told to do that,
-    # and not to fail a weak compare-and-swap by chance. The channel's registry rebuilds pointers from addresses, which
-    # `-Zmiri-strict-provenance` refuses: don't set it for code that runs the channel.
-    CARGO_TARGET_DIR=target/miri MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-address-reuse-rate=1.0 -Zmiri-address-reuse-cross-thread-rate=0.0 -Zmiri-compare-exchange-weak-failure-rate=0.0" cargo +nightly miri test --lib reused_address -- --ignored
+    # and not to fail a weak compare-and-swap by chance. The stacks, the job queue and the channel's registry make
+    # pointers again from addresses, which `-Zmiri-strict-provenance` refuses: don't set it for code that runs them.
+    # A filter that matches nothing passes, so the line fails unless at least ten tests ran.
+    CARGO_TARGET_DIR=target/miri MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-address-reuse-rate=1.0 -Zmiri-address-reuse-cross-thread-rate=0.0 -Zmiri-compare-exchange-weak-failure-rate=0.0" bash -c 'out=$(cargo +nightly miri test --lib reused_address -- --ignored 2>&1); status=$?; printf "%s\n" "$out"; [ $status -eq 0 ] && printf "%s\n" "$out" | grep -Eq "test result: ok\. [1-9][0-9]+ passed"'
 
 # Rustdoc with warnings as errors, public API only
 doc:

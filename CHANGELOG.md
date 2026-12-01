@@ -2,7 +2,9 @@
 
 ## 0.17.1
 
-- `GkReceiver::poll_recv` (and `recv_async`) no longer waits for another thread. A sender that wakes the receiver holds
+- `GkReceiver::poll_recv` (and `recv_async`) no longer waits for a sender's wake-up. (With `GkRegionMemory`, a poll
+  that frees a dropped sender's memory still takes the region's spin lock, which a sender holds briefly while it is
+  created, grows or is dropped.) A sender that wakes the receiver holds
   its one waker while it runs `GkWaker::unpark` (an executor's `wake()`). Until then, the next poll of an empty channel
   waited for the sender to give the waker back: for as long as `unpark` took, or, if `unpark` panicked, until another
   job arrived. Now the poll publishes a clone of the task's own `Waker`, in a task cell, and the sender that claims it
@@ -25,15 +27,56 @@
 - A sender that woke a task through its task cell used the pointer it had loaded before it claimed the cell. In between,
   that cell could be freed with another sender and a new one allocated at the same address. The claim, which compares
   addresses, then succeeded, and the sender used a pointer to freed memory (undefined behaviour). It now uses the
-  pointer the claim returns. A review found this before the release, and Miri reproduces it when it is told to reuse
-  freed addresses; it has not been seen on real hardware. `just miri` runs that interleaving.
+  pointer the claim returns. Miri reproduces it when it is told to reuse freed addresses; it has not been seen on real
+  hardware. `just miri` runs that interleaving.
 - A new sender could leave a pointer to freed memory in the receiver's list of senders. It links itself to the newest
   registered sender before the compare-and-swap that registers it. In between, that sender could be retired and freed,
   and another one allocated at the same address and registered. The compare-and-swap then succeeded, and the receiver
   followed the old pointer (undefined behaviour). The receiver now makes each of these links again from its address
   (exposed provenance), so Miri's `-Zmiri-strict-provenance` can no longer be used on the channel. 0.17.0 has the same
-  push. A review found it before this release, and Miri reproduces it when it is told to reuse freed addresses; it has
-  not been seen on real hardware.
+  push. Miri reproduces it when it is told to reuse freed addresses; it has not been seen on real hardware.
+- If there is no room for the receiver and the drop of the waker passed to `receiver_with_waker` panics, nothing is
+  left behind any more: the receiver can be taken again, and no memory stays allocated.
+- A push onto a Treiber stack could leave a link that pointed into freed memory: `push_to_stack` and `push_chain` on
+  an `AtomicPtr`, `TreiberQueue::push`, `GkParkingStack::push` and `push_chain`, `GkParkingQueue::try_push`, and in
+  `GkTreiberMpmc` a lane's `push` and the hand-back of a chain that was dropped with no slot free. A push writes the
+  head it loaded into its node's link and then swaps the head with a compare-and-swap, which compares addresses. In
+  between, that head could be reaped and freed, and a new node allocated at the same address and pushed. The swap then
+  succeeded and the chain was right, but the link was a copy of the pointer to the freed node, and following it is
+  undefined behaviour. 0.17.0 and earlier releases have the same pushes. Now a link is good for its address only:
+  every push exposes the node that becomes the head, and whatever follows a link (`TreiberNode::reverse_in_place`,
+  `TreiberStackIterator` and its drop, `GkParkingStack`'s drop, a lane's reap) makes the pointer again from the
+  address (exposed provenance): by then the node at that address was pushed, hence exposed, which is what the
+  language's rules ask of such a cast. So walk a reaped chain with the iterator, or after `reverse_in_place` (which
+  leaves an ordinary pointer in every link), not with a loop of your own over `next`: straight after a reap, such a
+  loop is still undefined behaviour in that race. As a second line of defence the stack and parking pushes also make
+  their link from the address of the head they loaded, which lets such a loop pass Miri (Miri decides what such a
+  pointer may reach at each use), but that cast runs before the new node exists and the language does not allow for
+  it. None of this is machine code: the pushes, the iterator, its drop, the reversal and `GkParkingStack`'s drop
+  compile to the same instructions as before (x86-64, release build). Miri reproduces the fault when it is told to reuse
+  freed addresses; it has not been seen on real hardware. Consequences: as for the channel,
+  Miri's `-Zmiri-strict-provenance` can no longer be used on code that runs the stacks, the parking types or
+  `GkTreiberMpmc`, and Miri no longer reports a stale pointer of this kind in code that uses them. The crate's own
+  types (`iterator()`, `GkTreiberMpmc`, the channel) now reverse chains with their own function, not through
+  `TreiberNode::reverse_in_place`, so an override of that method is no longer called by them.
+- `GkTreiberMpmc`: a worker that took a job from a chain slot used the pointer it had loaded before its
+  compare-and-swap claimed the slot. In between, the chain's owner could take that job, run and free it, and a later
+  reap share a new job at the same address in the same slot. The claim then succeeded, and the worker used (and handed
+  out) a pointer to the freed job (undefined behaviour, through the safe `try_reap`). It now uses the pointer the claim
+  returns, also when it finds a later chain there and puts the job back. 0.17.0 has the same code. Found and reproduced
+  like the fault above.
+- A zero-sized waker (`struct Spin; impl GkWaker for Spin`) made `receiver()` and `receiver_with_waker` ask the
+  channel's memory for zero bytes, against the promise in `GkChannelMemory`'s contract: a panic in a debug build, and
+  with `GkHeapMemory` in a release build a zero-sized allocation (undefined behaviour). 0.17.0 has the same call. Such
+  a waker now takes no memory.
+- `GkSender` and `GkReceiver` are `UnwindSafe` again, as in 0.17.0 (the task cell they now point to had taken that
+  away, so `catch_unwind(move || sender.send(..))` no longer compiled). `tests/auto_traits.rs` pins `Send`, `Sync`,
+  `Unpin`, `UnwindSafe` and `RefUnwindSafe` of every public type at compile time.
+- `just miri` runs the forced interleavings for all of these (`src/reused_address_tests.rs`, compiled under Miri
+  only: each checks that the address was reused and that the stopped compare-and-swap succeeded at once), the
+  `GkTreiberMpmc` suite, and the waker layouts also in a release build. Each part of the fixes was removed in turn,
+  and each removal made at least one of these tests fail. The line fails if fewer than ten tests ran. The loom models
+  fail if they explore a single schedule.
 - If a value's `Drop` panics while the receiver is being dropped, the rest of its chain is still leaked, as before.
   The receiver now still closes and empties the other senders' outboxes, since it alone does that now, and then lets
   the first panic go on. (Before, each other sender emptied its own outbox when it was dropped.) Values are dropped on
@@ -43,6 +86,7 @@
   `SeqCst` fences for closing: the sleep handshake has one fence on each side, and closing needs none. A sender's drop
   now runs one `SeqCst` fence (it ran one, a `SeqCst` `fetch_sub` and a `SeqCst` load). Each sender and the receiver
   allocate one task cell (16 bytes on 64-bit targets) when they are created. Sleeping and waking still allocate nothing.
+  When the receiver takes newly registered senders, it now walks them once to make their links again.
 - The channel uses loom's atomics under `cfg(gk_loom)`, and `tests/loom_channel.rs` (part of `just loom`) runs the real
   code: wake-ups against polls by other tasks, held and panicking `unpark`s, the disconnect, and sends, new senders and
   dropped senders against the receiver's drop. `tests/treiber_channel_progress.rs` reaches the same interleavings with

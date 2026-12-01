@@ -187,8 +187,15 @@ drop(handle); // calls Header::release
 A lock-free stack where each node holds its own `next` pointer. Many threads
 can push at once. A consumer takes the whole stack with one atomic swap
 (`reap_all`) and then walks the nodes with no further atomic operations.
-Nodes are never popped one at a time, so the stack is not affected by the ABA
-problem.
+Nodes are never popped one at a time, so a head that goes away and comes back
+at the same address still leaves a correct chain (no ABA problem), without
+hazard pointers, epochs or tags. Walk a reaped chain with the iterators or
+reverse it with `TreiberNode::reverse_in_place` first, not with your own loop
+over `next`: a link is good for its address only (the node it was copied from
+may have been freed and another one pushed at that address), and those two
+make the pointer again from it. That uses
+exposed provenance, so Miri's `-Zmiri-strict-provenance` can't be used on code
+that runs the stacks, the parking types, `GkTreiberMpmc` or the channel.
 
 Steps:
 
@@ -534,8 +541,15 @@ chunks whose nodes are all back home. `GkTreiberChannel::with_config(GkTreiberCh
 size, receiver spin, return batch, bound, `single_producer` (a 1:1 channel) and `lifo`; every field defaults to its
 `GK_*` constant. The receiver spins briefly, then sleeps; the first producer to find it asleep wakes it. Whether it
 sleeps is kept in the outbox heads (a parked marker, as in `GkParkingStack`), so a send is one `Release`
-compare-and-swap and reads no other shared state; only the send that replaces a marker looks for the sleeping
-receiver. Memory: about 65 KiB per sender while idle (4096 16-byte nodes), 15.7 bytes per queued `u64` against crossbeam's 16.3.
+compare-and-swap and, besides the head, reads only a flag that changes once (the receiver is gone); only the send that
+replaces a marker looks for the sleeping receiver.
+
+Dropping the receiver closes the channel: it drops the values it has not handed out and puts a closed marker in every
+outbox. A send that overlaps the drop is either before the marker (`Ok`, and the drop frees its value) or after it
+(`Closed`, with the value handed back). So once a send that returned `Ok` and the receiver's drop have both returned,
+the value was received or dropped, even while its sender lives. `Ok` does not mean that the value was received.
+
+Memory: about 65 KiB per sender while idle (4096 16-byte nodes), 15.7 bytes per queued `u64` against crossbeam's 16.3.
 
 `lifo` is for work that needs no ordering: the receiver skips the reverse that makes each producer's chain oldest-first
 and hands it out newest-first. That is the fastest mode with any number of producers (see the benchmark). A `lifo`
@@ -549,7 +563,13 @@ Two hooks, both type parameters with defaults (`GkTreiberChannel<T, W = GkThread
 
 - `GkWaker` (`prepare`, `park`, `unpark`): how the receiver sleeps and is woken. The default uses `std::thread::park`;
   a thread pool or runtime supplies its own through `receiver_with_waker`. With `GkTaskWaker`, `recv_async().await`
-  and `poll_recv` receive from async code on tokio or any other executor.
+  and `poll_recv` receive from async code on tokio or any other executor. `poll_recv` never waits for a sender's
+  wake-up, even if one is still inside `unpark` (an executor's `wake()`) for an earlier poll: the channel then keeps
+  the new task's waker itself and wakes it directly, without `unpark`. A wake-up that panics leaves the channel
+  working. (With `GkRegionMemory`, a poll that frees a dropped sender's memory takes the region's spin lock, which a
+  sender holds briefly while it is created, grows or is dropped.)
+  The blocking receives can't sleep while an `unpark` is still running; they look for jobs, the disconnect and their
+  deadline in a loop until it returns.
 - `GkChannelMemory` (`allocate`, `deallocate`): where the channel allocates. `GkTreiberChannel::with_memory(config,
   memory)` with `GkRegionMemory::new(base, len)` puts many channels in a region you map yourself.
 

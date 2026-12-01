@@ -23,8 +23,11 @@
 //! ([`GkTreiberMpmcConfig::max_chains`]), then takes its jobs from that slot one at a time. A take is a
 //! compare-and-swap that puts a `HELD` marker in the slot, a read of the first job's link and a store of the rest:
 //! a few instructions on a cache line nobody else touches while its owner is busy. A worker never reads a job before
-//! its compare-and-swap made the chain its own, so there is no ABA problem: a slot that holds the same address again
-//! holds a chain starting there, whoever published it.
+//! its compare-and-swap made the chain its own, and then uses the pointer that compare-and-swap returns, not the one it
+//! loaded before: a slot that holds the same address again holds a chain starting there, whoever published it, but the
+//! job that was at that address may have been run and freed in between. In the same way a lane's links are good for
+//! their address only (a push and a chain put back can race with a reap), as in
+//! [`treiber_stack`](crate::treiber_stack#links-are-made-again-from-their-address): the reap makes them again.
 //!
 //! # Rescuing a stalled chain
 //!
@@ -84,7 +87,7 @@ use super::{
     channel_memory::{GkChannelMemory, GkHeapMemory},
     free_value,
 };
-use crate::treiber_stack::TreiberNode;
+use crate::treiber_stack::{TreiberNode, expose, reverse_chain};
 use crossbeam_utils::{Backoff, CachePadded};
 
 use std::{
@@ -211,7 +214,11 @@ impl<N: TreiberNode> GkLane<N> {
         if head.is_null() {
             return ptr::null_mut();
         }
-        let (first, _, count) = N::reverse_in_place(head);
+        // The reversal also makes every link again from its address: a push or a `give_back` may have left one with the
+        // pointer of a freed job. From here on the chain's links are ordinary pointers, which is why nothing after a
+        // reap (the slots, a private chain, `for_each_job`) makes them again. `reverse_chain`, not the trait's method,
+        // which a job type could override.
+        let (first, _, count) = reverse_chain(head);
         // Relaxed: a ranking hint.
         self.taken.fetch_add(count as u64, Ordering::Relaxed);
         first
@@ -352,13 +359,19 @@ impl<N: TreiberNode, M: GkChannelMemory> GkMpmcShared<N, M> {
     /// `SeqCst` CAS, like a push.
     fn give_back(&self, chain: *mut N, lane: usize) {
         let lane = self.lane(lane);
-        let (newest, oldest, count) = N::reverse_in_place(chain);
+        let (newest, oldest, count) = reverse_chain(chain);
         // Relaxed: a ranking hint; these jobs are pending again.
         lane.taken.fetch_sub(count as u64, Ordering::Relaxed);
+        // `newest` becomes the lane's head, which the producer's next push links to (see `GkMpmcLane::push`). Its push
+        // exposed it already; this keeps the rule "whatever becomes a head is exposed" in one place per push.
+        expose(newest);
         let mut head = lane.pending.load(Ordering::Relaxed);
         loop {
-            // Safety: the chain is ours until the CAS publishes it.
+            // Safety: the chain is ours until the CAS publishes it. The link is good for its address only: the head may
+            // be reaped, run and freed, and a job at the same address pushed, before the CAS (the reap makes it again).
             unsafe { (*oldest).next().store(head, Ordering::Relaxed) };
+            #[cfg(all(test, miri, not(gk_loom)))]
+            crate::reused_address_tests::pause(crate::reused_address_tests::Point::MpmcGiveBack);
             match lane.pending.compare_exchange_weak(head, newest, Ordering::SeqCst, Ordering::Relaxed) {
                 // BRANCH: published
                 Ok(_) => return,
@@ -425,10 +438,15 @@ impl<N: TreiberNode, M: GkChannelMemory> GkMpmcShared<N, M> {
             }
             // Acquire pairs with the Release that put `head` here (a publish or the previous taker's store): the
             // chain's links are visible. Only now is the chain ours; nothing was read through `head` before.
+            #[cfg(all(test, miri, not(gk_loom)))]
+            crate::reused_address_tests::pause(crate::reused_address_tests::Point::MpmcSlotClaim);
+            // The job used from here on (handed out, or stored back below) is the one the CAS returns, never the one
+            // loaded above: that one may have been run and freed in between, and another job at the same address shared
+            // here since.
             // BRANCH: lost to another worker (or a spurious failure); look again
-            if slot.head.compare_exchange_weak(head, held(), Ordering::Acquire, Ordering::Relaxed).is_err() {
+            let Ok(head) = slot.head.compare_exchange_weak(head, held(), Ordering::Acquire, Ordering::Relaxed) else {
                 continue;
-            }
+            };
             // Relaxed: the publish (or a claim) wrote it before the Release we acquired, and nobody changes it while we
             // hold the slot.
             let mut current = slot.generation.load(Ordering::Relaxed);
@@ -1073,10 +1091,16 @@ impl<N: TreiberNode, M: GkChannelMemory> GkMpmcLane<N, M> {
         // Relaxed: a ranking hint; this handle is the only writer.
         lane.pushed.store(self.pushed, Ordering::Relaxed);
         let job = job.as_ptr();
+        // The job becomes the lane's head, which the next push or a `give_back` links to. That link is good for its
+        // address only, and the reap makes the pointer again from it, which it may do because of this. No machine code.
+        expose(job);
         let mut head = lane.pending.load(Ordering::Relaxed);
         loop {
-            // Safety: the job is ours until the CAS publishes it.
+            // Safety: the job is ours until the CAS publishes it. The link is good for its address only: a worker may
+            // reap, run and free the head, and a `give_back` put a job at the same address there, before the CAS.
             unsafe { (*job).next().store(head, Ordering::Relaxed) };
+            #[cfg(all(test, miri, not(gk_loom)))]
+            crate::reused_address_tests::pause(crate::reused_address_tests::Point::MpmcPush);
             // SeqCst: publishes the job and orders it before the pool's SeqCst fence (or state update).
             match lane.pending.compare_exchange_weak(head, job, Ordering::SeqCst, Ordering::Relaxed) {
                 // BRANCH: published

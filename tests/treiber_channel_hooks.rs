@@ -432,3 +432,70 @@ fn small_hooks_under_contention() {
     let channel = GkTreiberChannel::<u64>::with_config(config.with_single_producer(true)).unwrap();
     run_traffic(&channel, 1, 40);
 }
+
+/// Heap memory with a number of allocations left; it counts the blocks that are out.
+#[derive(Clone)]
+struct Limited {
+    left: Arc<AtomicIsize>,
+    live: Arc<AtomicUsize>,
+}
+
+// Safety: the heap memory does the allocating.
+unsafe impl GkChannelMemory for Limited {
+    fn allocate(&self, layout: Layout) -> Option<NonNull<u8>> {
+        // BRANCH: none left (the count then goes below zero, and the test sets it again)
+        if self.left.fetch_sub(1, Ordering::SeqCst) <= 0 {
+            return None;
+        }
+        let block = GkHeapMemory.allocate(layout)?;
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Some(block)
+    }
+
+    unsafe fn deallocate(&self, block: NonNull<u8>, layout: Layout) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        // Safety: forwarded from this function's contract.
+        unsafe { GkHeapMemory.deallocate(block, layout) }
+    }
+}
+
+/// A waker whose drop panics when it is told to.
+struct PanicsOnDrop(bool);
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        if self.0 {
+            std::panic::resume_unwind(Box::new("planned"));
+        }
+    }
+}
+
+impl GkWaker for PanicsOnDrop {
+    fn prepare(&mut self) {}
+
+    fn park(&self, _: Option<Duration>) {}
+
+    fn unpark(&self) {}
+}
+
+/// There is no room for the receiver, and the drop of the waker that was passed in panics. The receiver can still be
+/// taken later, and nothing is left allocated.
+#[test]
+fn a_receiver_without_memory_can_be_taken_again_even_if_the_wakers_drop_panics() {
+    // The receiver takes two blocks; fail at the first and at the second.
+    for room in 0..2 {
+        let (left, live) = (Arc::new(AtomicIsize::new(isize::MAX)), Arc::new(AtomicUsize::new(0)));
+        let memory = Limited { left: left.clone(), live: live.clone() };
+        let channel = GkTreiberChannel::<u64, PanicsOnDrop, Limited>::with_memory(small(4), memory).unwrap();
+        let before = live.load(Ordering::SeqCst);
+        left.store(room, Ordering::SeqCst);
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| channel.receiver_with_waker(PanicsOnDrop(true)).err()));
+        assert!(taken.is_err(), "room for {room}: the waker's panic comes out");
+        assert_eq!(live.load(Ordering::SeqCst), before, "room for {room}: nothing stays allocated");
+        left.store(isize::MAX, Ordering::SeqCst);
+        let receiver = channel.receiver_with_waker(PanicsOnDrop(false));
+        assert!(receiver.is_ok(), "room for {room}: the receiver can be taken again, got {:?}", receiver.err());
+        drop((receiver, channel));
+        assert_eq!(live.load(Ordering::SeqCst), 0, "room for {room}");
+    }
+}

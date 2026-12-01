@@ -166,16 +166,29 @@ impl Receiver {
     }
 }
 
-fn builder() -> loom::model::Builder {
+fn check(model: impl Fn() + Send + Sync + 'static) {
     let mut b = loom::model::Builder::new();
+    // Loom reads these from the environment, and a run that one of them cuts short passes.
+    b.max_permutations = None;
+    b.max_duration = None;
+    b.checkpoint_file = None;
+    // `LOOM_MAX_PREEMPTIONS` is the one limit still taken from the environment (to try a deeper bound). Below 3 it
+    // explores less than this gate is meant to: leave it unset for `just loom`.
     if b.preemption_bound.is_none() {
         b.preemption_bound = Some(3);
     }
-    b
+    // Counted with `std` types, which outlive the closure: a model that explores one schedule shows nothing.
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    b.check(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        model()
+    });
+    assert!(runs.load(std::sync::atomic::Ordering::Relaxed) > 1, "the model explored one schedule only, so it shows nothing");
 }
 
 fn model(seqcst_fence: bool) {
-    builder().check(move || {
+    check(move || {
         let shared = Arc::new(Shared::new());
         let early = {
             let shared = shared.clone();

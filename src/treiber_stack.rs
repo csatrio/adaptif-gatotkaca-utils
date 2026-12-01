@@ -7,11 +7,49 @@
 //! - [`TreiberQueue`]: a stack with an approximate size limit.
 //!
 //! Nodes are only ever removed all at once (one atomic swap of the head), never
-//! popped one by one. Because there is no compare-and-swap pop, the stack is
-//! not affected by the ABA problem and works with many concurrent producers.
+//! popped one by one. Because there is no compare-and-swap pop, a head that
+//! goes away and comes back at the same address still leaves a correct chain,
+//! with many concurrent producers and no hazard pointers, epochs or tags.
 //!
 //! All nodes are passed as raw pointers. A pushed node must be valid, must not
 //! be in another stack, and must stay alive until it is taken off again.
+//!
+//! # Links are made again from their address
+//!
+//! A push writes the head it loaded into its node's `next`, then swaps the head
+//! with a compare-and-swap, which compares addresses only. In between, that old
+//! head may be taken and freed, and a new node allocated at the same address
+//! and pushed. The swap then succeeds and the chain is right, but the link was
+//! copied from a pointer into the freed allocation, and Rust (and Miri) treats
+//! following it as a use after free. The pusher can't correct the link: it is
+//! public as soon as the swap succeeds.
+//!
+//! So a link is good for its address only, and the pointer is made again from
+//! it ([exposed provenance](core::ptr#exposed-provenance)). This compiles to
+//! nothing:
+//!
+//! - every push exposes the node that becomes the head;
+//! - whatever in this crate follows a link that a racing push may have written
+//!   makes the pointer again first: [`TreiberNode::reverse_in_place`],
+//!   [`TreiberStackIterator`] and the types built on them. By then the node it
+//!   points at was pushed, so it was exposed, which is what the language's
+//!   rules for such a cast ask for. **Walk a taken chain with these**, or
+//!   reverse it first: `reverse_in_place` leaves ordinary pointers in every
+//!   link, and a chain may be walked in any way after it;
+//! - a push also makes its link from the address of the head it loaded. That
+//!   is a second line of defence only, for a hand-written loop that loads
+//!   `next` itself, newest first, straight after a reap. In the race above the
+//!   cast runs before the new node exists, so by the documented rules such a
+//!   loop is still undefined behaviour there. It passes Miri because Miri
+//!   decides what such a pointer may reach at each use, not at the cast.
+//!
+//! A pointer made this way can reach any exposed node at its address, so Miri
+//! no longer reports a later mistake of this kind in code that uses the stacks
+//! (a stale pointer to an address where an exposed node lives again).
+//!
+//! Miri's `-Zmiri-strict-provenance` refuses these casts, so it can't be used
+//! on code that runs the stacks; `-Zmiri-permissive-provenance` silences the
+//! warning about them.
 //!
 //! # Memory ordering
 //!
@@ -55,7 +93,10 @@ pub trait GkTreiberPtr<T: TreiberNode> {
     /// Takes the whole chain and leaves the stack empty.
     ///
     /// The returned head now owns the chain, newest node first. Use
-    /// [`GkTreiberStackIterator`] to walk it.
+    /// [`GkTreiberStackIterator`] to walk it (or [`TreiberNode::reverse_in_place`]
+    /// first), not a loop of your own over `next`: they make each link's
+    /// pointer again from its address (see the
+    /// [module docs](self#links-are-made-again-from-their-address)).
     ///
     /// If the stack is already empty this only does a load, so polling an empty
     /// stack does not take the cache line away from the producers.
@@ -119,6 +160,9 @@ impl<T: TreiberNode> GkTreiberPtr<T> for AtomicPtr<T> {
     // Safe by design (see the trait docs): the caller vouches for the pointers, like `push_to_stack`.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn push_chain(&self, first: *mut T, last: *mut T) {
+        // `first` becomes the head, which a later push links to: whoever follows that link makes the pointer again
+        // from its address (see the module docs), and may do so because of this.
+        expose(first);
         // A push that succeeds first time never calls the backoff. `spin` (not
         // `snooze`) so a lock-free push never yields its time slice to the OS.
         let backoff = Backoff::new();
@@ -127,7 +171,9 @@ impl<T: TreiberNode> GkTreiberPtr<T> for AtomicPtr<T> {
         let mut head = self.load(Ordering::Relaxed);
         loop {
             // Safety: the caller owns the chain exclusively until the CAS succeeds.
-            unsafe { (*last).next().store(head, Ordering::Relaxed) };
+            unsafe { (*last).next().store(remade(head), Ordering::Relaxed) };
+            #[cfg(all(test, miri, not(gk_loom)))]
+            crate::reused_address_tests::pause(crate::reused_address_tests::Point::StackPush);
             // Release on success publishes the nodes' `next` and payload to the reaper.
             match self.compare_exchange_weak(head, first, Ordering::Release, Ordering::Relaxed) {
                 Ok(_) => return,
@@ -138,6 +184,46 @@ impl<T: TreiberNode> GkTreiberPtr<T> for AtomicPtr<T> {
             }
         }
     }
+}
+
+/// Marks `node`'s allocation as one that [`remade`] may make a pointer to. Every push does this for the node that
+/// becomes the head. No machine code.
+#[inline(always)]
+pub(crate) fn expose<N>(node: *mut N) {
+    let _ = node.expose_provenance();
+}
+
+/// A link's pointer, made again from its address (see the [module docs](self#links-are-made-again-from-their-address)).
+/// No machine code.
+///
+/// A link written by a push can hold the right address with the pointer of a freed allocation, so nothing may be read
+/// through the link as it is. This exposes the link's own pointer, which covers a link nobody pushed over, and then asks
+/// for a pointer to whatever exposed allocation is at that address: the old one if it is alive, else the node that was
+/// pushed there since ([`expose`]d by its push).
+#[inline(always)]
+pub(crate) fn remade<N>(link: *mut N) -> *mut N {
+    ptr::with_exposed_provenance_mut(link.expose_provenance())
+}
+
+/// The body of [`TreiberNode::reverse_in_place`]. The crate calls this, never the trait method: a node type can
+/// override that one, and the job queue and the iterators are sound only if every link is made again here.
+#[inline]
+pub(crate) fn reverse_chain<N: TreiberNode>(head: *mut N) -> (*mut N, *mut N, usize) {
+    let mut curr = head;
+    let mut prev = core::ptr::null_mut();
+    let tail = head;
+    let mut count = 0;
+
+    while !curr.is_null() {
+        // The link is good for its address only; `prev`, written back, is an ordinary pointer.
+        let next_ptr = remade(unsafe { (*curr).next().load(Ordering::Relaxed) });
+        unsafe { (*curr).next().store(prev, Ordering::Relaxed) };
+        prev = curr;
+        curr = next_ptr;
+        count += 1;
+    }
+
+    (prev, tail, count)
 }
 
 /// A node that can be linked into a Treiber stack.
@@ -186,24 +272,16 @@ pub trait TreiberNode {
     ///
     /// Every node in the chain must be valid, and no other thread may touch
     /// the chain while it is being reversed.
+    ///
+    /// It makes each link's pointer again from its address before it follows
+    /// it (see the [module docs](self#links-are-made-again-from-their-address)),
+    /// and leaves ordinary pointers in every link. There is no reason to
+    /// override it; the crate's own types do not call an override.
     fn reverse_in_place(head: *mut Self) -> (*mut Self, *mut Self, usize)
     where
         Self: Sized,
     {
-        let mut curr = head;
-        let mut prev = core::ptr::null_mut();
-        let tail = head;
-        let mut count = 0;
-
-        while !curr.is_null() {
-            let next_ptr = unsafe { (*curr).next().load(Ordering::Relaxed) };
-            unsafe { (*curr).next().store(prev, Ordering::Relaxed) };
-            prev = curr;
-            curr = next_ptr;
-            count += 1;
-        }
-
-        (prev, tail, count)
+        reverse_chain(head)
     }
 
     /// Frees a node that a [`TreiberStackIterator`] was dropped without yielding.
@@ -318,7 +396,8 @@ impl<N: TreiberNode> Iterator for TreiberStackIterator<N> {
 
         // Safety: nodes of a reaped chain are valid and owned by the iterator.
         let link = unsafe { (*ptr).next() };
-        self.curr = link.load(Ordering::Relaxed);
+        // The link is good for its address only.
+        self.curr = remade(link.load(Ordering::Relaxed));
         // The yielded node must not point back into the chain.
         link.store(ptr::null_mut(), Ordering::Relaxed);
 
@@ -334,7 +413,8 @@ impl<N: TreiberNode> Drop for TreiberStackIterator<N> {
         while !ptr.is_null() {
             // Safety: unyielded nodes are valid and owned by the iterator.
             let link = unsafe { (*ptr).next() };
-            let next_ptr = link.load(Ordering::Relaxed);
+            // The link is good for its address only.
+            let next_ptr = remade(link.load(Ordering::Relaxed));
             link.store(ptr::null_mut(), Ordering::Relaxed);
 
             // Deallocate or return unconsumed node
@@ -362,7 +442,7 @@ pub trait GkTreiberStackIterator<N: TreiberNode> {
 impl<N: TreiberNode> GkTreiberStackIterator<N> for AtomicPtr<N> {
     fn iterator(self) -> TreiberStackIterator<N> {
         // The chain is ours after `reap_all`: plain loads and stores, no RMW per node.
-        let (head, _tail, _count) = N::reverse_in_place(self.into_inner());
+        let (head, _tail, _count) = reverse_chain(self.into_inner());
         // Safety: `self` was passed by value, so nothing else can reach the chain.
         unsafe { TreiberStackIterator::from_head(head) }
     }

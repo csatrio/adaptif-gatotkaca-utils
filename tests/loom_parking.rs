@@ -74,17 +74,30 @@ fn drain(stack: &GkParkingStack<Node>) -> (u64, u64) {
     (sum, n)
 }
 
-fn builder() -> loom::model::Builder {
+fn check(model: impl Fn() + Send + Sync + 'static) {
     let mut b = loom::model::Builder::new();
+    // Loom reads these from the environment, and a run that one of them cuts short passes.
+    b.max_permutations = None;
+    b.max_duration = None;
+    b.checkpoint_file = None;
+    // `LOOM_MAX_PREEMPTIONS` is the one limit still taken from the environment (to try a deeper bound). Below 3 it
+    // explores less than this gate is meant to: leave it unset for `just loom`.
     if b.preemption_bound.is_none() {
         b.preemption_bound = Some(3);
     }
-    b
+    // Counted with `std` types, which outlive the closure: a model that explores one schedule shows nothing.
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    b.check(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        model()
+    });
+    assert!(runs.load(std::sync::atomic::Ordering::Relaxed) > 1, "the model explored one schedule only, so it shows nothing");
 }
 
 /// Two producers (one single push, one two-node chain) and a consumer that sleeps between drains.
 fn model(clear_before_park: bool) {
-    builder().check(move || {
+    check(move || {
         let stack = Arc::new(GkParkingStack::<Node>::new());
         let bell = Arc::new(Bell::default());
 
@@ -159,7 +172,7 @@ fn wrong_order_model() {
 /// With a limit of 1 and no release, exactly one of two racing pushes is admitted, and the refused node is untouched.
 #[test]
 fn queue_admits_exactly_up_to_the_limit() {
-    builder().check(|| {
+    check(|| {
         let q = Arc::new(GkParkingQueue::<Node>::new(1));
         let admitted = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = (0..2)
@@ -192,7 +205,7 @@ fn queue_admits_exactly_up_to_the_limit() {
 /// visible to the consumer.
 #[test]
 fn queue_release_lets_a_refused_producer_in() {
-    builder().check(|| {
+    check(|| {
         let q = Arc::new(GkParkingQueue::<Node>::new(1));
         let _ = unsafe { q.try_push(node(5)) }.unwrap();
         let producer = {

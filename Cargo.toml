@@ -1,6 +1,6 @@
 [package]
 name = "adaptif-gatotkaca-utils"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Low-level building blocks used by the adaptif-gatotkaca transport system: a no-hash u64 map, intrusive ref-counted pointers, a lock-free Treiber stack, a many-producer single-consumer channel built on it, Treiber stacks that tell producers when the consumer sleeps, and a many-producer many-consumer job queue for thread pools."
@@ -28,7 +28,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 loom = "0.7"
 
 [lints.rust]
-# `--cfg gk_loom` runs the loom models (tests/loom_parking.rs). A crate-specific name, so dependencies (tokio)
+# `--cfg gk_loom` runs the loom models (tests/loom_*.rs). A crate-specific name, so dependencies (tokio)
 # do not switch to their own `cfg(loom)` code paths.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(gk_loom)"] }
 

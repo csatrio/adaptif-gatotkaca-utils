@@ -60,8 +60,18 @@
 //! Nodes are only ever taken all at once, and a push sets `next` to the very value its compare-and-swap expects. A
 //! head that went `A -> null -> ... -> A` still yields a valid stack, so no hazard pointers, epochs or tags are needed.
 //! Only the consumer writes null and `PARKED`.
+//!
+//! That holds for addresses. If `A` was freed in between and the second `A` is a new node at the same address, the link
+//! is a copy of a pointer into the freed allocation. So links are good for their address only, as in
+//! [`treiber_stack`](crate::treiber_stack#links-are-made-again-from-their-address): a push exposes the node that
+//! becomes the head, and whatever follows a link makes the pointer again first ([`TreiberNode::reverse_in_place`],
+//! [`TreiberStackIterator`](crate::TreiberStackIterator), this stack's drop). Walk a reaped chain with those, not
+//! with a loop of your own over `next`.
 
-use crate::TreiberNode;
+use crate::{
+    TreiberNode,
+    treiber_stack::{expose, remade},
+};
 use core::ptr::{self, NonNull};
 use crossbeam_utils::{Backoff, CachePadded};
 
@@ -137,13 +147,19 @@ impl<N: TreiberNode> GkParkingStack<N> {
     /// the same chain. `last.next` is overwritten.
     #[must_use = "when this returns true the consumer is asleep and must be woken"]
     pub unsafe fn push_chain(&self, first: NonNull<N>, last: NonNull<N>) -> bool {
+        // `first` becomes the head, which a later push links to: whoever follows that link makes the pointer again
+        // from its address (see the module docs), and may do so because of this.
+        expose(first.as_ptr());
         let backoff = Backoff::new();
         let mut head = self.head.load(Ordering::Relaxed);
         loop {
-            // `PARKED` is a state, not a node: the new chain ends there.
-            let link = if head == parked() { ptr::null_mut() } else { head };
+            // `PARKED` is a state, not a node: the new chain ends there. A node's pointer is made from its address, so
+            // that a hand-written walk of the reaped chain passes Miri too.
+            let link = if head == parked() { ptr::null_mut() } else { remade(head) };
             // Safety: the caller owns the chain until the compare-and-swap succeeds.
             unsafe { last.as_ref().next().store(link, core::sync::atomic::Ordering::Relaxed) };
+            #[cfg(all(test, miri, not(gk_loom)))]
+            crate::reused_address_tests::pause(crate::reused_address_tests::Point::ParkingPush);
             match self.head.compare_exchange_weak(head, first.as_ptr(), Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return head == parked(),
                 Err(actual) => {
@@ -208,7 +224,8 @@ impl<N: TreiberNode> Drop for GkParkingStack<N> {
         while !node.is_null() {
             // Safety: `&mut self`: nobody else can reach the chain; every node in it is valid.
             unsafe {
-                let next = (*node).next().load(core::sync::atomic::Ordering::Relaxed);
+                // The link is good for its address only.
+                let next = remade((*node).next().load(core::sync::atomic::Ordering::Relaxed));
                 N::drop_node(node);
                 node = next;
             }

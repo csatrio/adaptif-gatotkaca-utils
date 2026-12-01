@@ -102,6 +102,10 @@ impl<T> UnsafeCell<T> {
 #[repr(align(4))]
 pub(super) struct GkTaskCell(UnsafeCell<Option<Waker>>);
 
+// `GkSender` and `GkReceiver` hold a pointer to a cell, and are `UnwindSafe` only if the cell is `RefUnwindSafe`, as
+// they were before they had one. It is: its one change is a `mem::replace`, which can't panic half-way.
+impl std::panic::RefUnwindSafe for GkTaskCell {}
+
 impl GkTaskCell {
     pub(super) fn new() -> Self {
         Self(UnsafeCell::new(None))

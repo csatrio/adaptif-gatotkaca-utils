@@ -1,6 +1,6 @@
 //! N producers pushing into one reaper. Run with `cargo bench`.
 
-use adaptif_gatotkaca_utils::{GkTreiberPtr, GkTreiberStackIterator, TreiberNode};
+use adaptif_gatotkaca_utils::{GkParkingStack, GkTreiberPtr, GkTreiberStackIterator, TreiberNode, TreiberStackIterator};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use std::ptr;
 use std::sync::atomic::AtomicPtr;
@@ -79,5 +79,55 @@ fn walk(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench, walk);
+/// The same, newest first (`reversed_iterator`: one pass, no reversal), for a small and a large batch.
+fn reversed(c: &mut Criterion) {
+    for n in [64usize, 10_000] {
+        c.bench_function(&format!("reap_reversed/{n}"), |b| {
+            b.iter_batched(
+                || {
+                    let stack: AtomicPtr<Node> = AtomicPtr::new(ptr::null_mut());
+                    nodes(n).into_iter().for_each(|p| stack.push_to_stack(p));
+                    stack
+                },
+                |stack| {
+                    let mut count = 0;
+                    for p in stack.reap_all().reversed_iterator() {
+                        count += 1;
+                        drop(unsafe { Box::from_raw(p) });
+                    }
+                    assert_eq!(count, n);
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
+}
+
+/// A parking stack's consumer turn: 64 pushes, then reap, reverse and walk, as an event loop does per wake-up.
+fn parking(c: &mut Criterion) {
+    const N: usize = 64;
+    c.bench_function("parking_push_reap/64", |b| {
+        let stack = GkParkingStack::<Node>::new();
+        b.iter_batched(
+            || nodes(N),
+            |batch| {
+                for p in batch {
+                    // Safety: a fresh node, in no other stack.
+                    let _ = unsafe { stack.push(ptr::NonNull::new_unchecked(p)) };
+                }
+                let head = stack.reap().unwrap();
+                let (oldest, _, count) = Node::reverse_in_place(head.as_ptr());
+                assert_eq!(count, N);
+                // Safety: the reaped chain is ours.
+                for p in unsafe { TreiberStackIterator::from_head(oldest) } {
+                    drop(unsafe { Box::from_raw(p) });
+                }
+                assert!(stack.try_park());
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
+criterion_group!(benches, bench, walk, reversed, parking);
 criterion_main!(benches);

@@ -98,3 +98,14 @@ fn drop_mid_iteration_drops_each_unyielded_node_once() {
     drop(it);
     assert_eq!(DROPPED.load(Ordering::SeqCst), 6);
 }
+
+/// A hand-built chain that was never pushed has no exposed node, and the walkers must still follow it: they expose each
+/// link's own pointer before they make it again.
+#[test]
+fn a_chain_that_was_never_pushed_can_be_reversed_and_iterated() {
+    let (newest, oldest) = Node::link_chain((0..3).map(node)).unwrap();
+    let (head, tail, count) = Node::reverse_in_place(newest);
+    assert_eq!((head, tail, count), (oldest, newest, 3));
+    // Safety: the chain is ours.
+    assert_eq!(collect(unsafe { adaptif_gatotkaca_utils::TreiberStackIterator::from_head(head) }), [0, 1, 2]);
+}
