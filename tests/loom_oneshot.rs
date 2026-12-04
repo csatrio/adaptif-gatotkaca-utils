@@ -14,6 +14,10 @@
 //! Loom has no clock, so `wait`'s deadline branch (W6) is not modelled: its compare-and-swap is the retract (R), which
 //! the poll and abandon models run, and `timeouts_race_completions` in `tests/treiber_oneshot_slot.rs` runs the branch.
 //!
+//! Loom cannot show a completer that reads the handle after its terminal store (C3b before C3a): no loom operation lies
+//! between the two, so no schedule puts the waiter there, and the fault is a use of freed memory, which loom does not
+//! track. `a_waiter_that_does_not_park_frees_the_slot_at_once` in `tests/treiber_oneshot_slot.rs` shows it under Miri.
+//!
 //! ```sh
 //! RUSTFLAGS="--cfg gk_loom" cargo test --release --test loom_oneshot
 //! ```

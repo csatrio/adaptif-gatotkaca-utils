@@ -515,6 +515,50 @@ fn timeouts_race_completions() {
     });
 }
 
+/// C3a before C3b: the completion reads the handle out of the slot before it publishes the outcome. The waiter never
+/// parks (its `wait` only yields), so it may run between any two steps of the completer, and it frees the slot as soon
+/// as it has the value: Miri reports a completer that still read the slot after its terminal store.
+#[test]
+fn a_waiter_that_does_not_park_frees_the_slot_at_once() {
+    /// Yields in place of a sleep, and says when its handle is registered.
+    struct Spinning(Arc<AtomicBool>);
+
+    impl GkWaiter for Spinning {
+        type Handle = Count;
+
+        fn handle(&mut self) -> Count {
+            Count(Arc::new(AtomicUsize::new(0)))
+        }
+
+        fn wait(&mut self, _timeout: Option<Duration>) {
+            self.0.store(true, Ordering::SeqCst);
+            thread::yield_now();
+        }
+    }
+
+    within(30, || {
+        for _ in 0..load(200, 40) {
+            let slot = Slot::<u64, Count>::new();
+            let registered = Arc::new(AtomicBool::new(false));
+            let completer = thread::spawn({
+                let registered = registered.clone();
+                move || {
+                    // The waiter is in its `wait`, so its handle is registered and the completion takes C3.
+                    until(&registered);
+                    // Safety: the one completion; delivered, so it touches nothing afterwards.
+                    unsafe { GkOneshotSlot::complete(slot.get(), 7) }
+                }
+            });
+            // Safety: the one waiting side.
+            let value = unsafe { GkOneshotSlot::wait(slot.get(), &mut Spinning(registered), None) };
+            // Safety: delivered, so the memory is ours, while the completer may still be inside `complete`.
+            unsafe { slot.free() };
+            assert_eq!(value, Ok(7));
+            assert_eq!(completer.join().unwrap(), Ok(()));
+        }
+    });
+}
+
 // ==== Registering ====
 
 /// W4b: a waker left by a poll is taken out by a thread's wait, which registers its own handle. The completion wakes
