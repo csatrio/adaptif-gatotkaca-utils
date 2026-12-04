@@ -120,6 +120,12 @@ auto_traits! {
     GkTreiberPool<Job>:            [true,  false, true,  true,  false];
     GkTreiberPool<Job, GkRegionMemory>: [true, false, true, true, false];
     GkPoolBox<Job>:                [true,  true,  true,  true,  true];
+    GkThreadWaiter:                [true,  true,  true,  true,  true];
+    GkThreadWakeHandle:            [true,  true,  true,  true,  true];
+    GkTaskThreadWaiter:            [false, false, true,  true,  true];
+    GkOneshotSlot<String>:         [true,  true,  true,  true,  true];
+    GkOneshotSlot<String, std::task::Waker>: [true, true, true, true, true];
+    GkOneshotAbandoned<String, GkThreadWakeHandle>: [true, true, true, true, true];
 }
 
 /// What a user writes, and what stopped compiling when the two types lost `UnwindSafe`.

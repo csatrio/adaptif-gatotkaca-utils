@@ -15,6 +15,13 @@
   grows by blocks of `grow_nodes` (or refuses, when `bounded`), and `shrink` frees the blocks whose nodes are all
   at home. Nodes may outlive the pool. `GkPoolBox::into_raw` / `from_raw` carry a node through `GkTreiberMpmc`,
   the parking stacks or a plain stack; `TreiberNode::drop_node` for such a node is `drop(GkPoolBox::from_raw(..))`.
+- Added `GkWaiter` and `GkWakeHandle`: how the context that sent a job waits for its reply, and what wakes it. The
+  waiting context gives away an owned handle and keeps the waiter, so nothing is shared while a wake-up runs.
+  Shipped: `GkThreadWaiter` (an OS thread), `std::task::Waker` as a handle (async tasks), `GkTaskThreadWaiter` (a
+  thread that waits with a `Waker`). A green-thread runtime implements the two traits.
+- Added `GkOneshotSlot<T, K>`: the raw state machine of a oneshot, for a node of your own: one side completes it
+  with a value (or closes it), the other takes the value, waits for it through a `GkWaiter`, polls for it, or
+  abandons it. Each side learns from its last call whether the slot's memory is now its own.
 
 ## 0.17.1
 

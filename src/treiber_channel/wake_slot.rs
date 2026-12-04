@@ -76,24 +76,25 @@ use std::{
 use std::sync::atomic::{AtomicBool, AtomicPtr, fence};
 
 // The models run this code with loom's atomics, and its cell, which reports unsynchronised access.
+// (The cell is also the oneshot's, hence `pub(super)`.)
 #[cfg(gk_loom)]
-use loom::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicPtr, fence},
-};
+pub(super) use loom::cell::UnsafeCell;
+#[cfg(gk_loom)]
+use loom::sync::atomic::{AtomicBool, AtomicPtr, fence};
 
-/// `std`'s cell with the interface of loom's.
+/// `std`'s cell with the interface of loom's. Shared with the oneshot's slot.
 #[cfg(not(gk_loom))]
-struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
+pub(super) struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
 
 #[cfg(not(gk_loom))]
 impl<T> UnsafeCell<T> {
-    fn new(value: T) -> Self {
+    /// `const`, so a oneshot slot can be made in a constant. (Loom's is not, and needs not be.)
+    pub(super) const fn new(value: T) -> Self {
         Self(std::cell::UnsafeCell::new(value))
     }
 
     #[inline(always)]
-    fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
+    pub(super) fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
         f(self.0.get())
     }
 }
