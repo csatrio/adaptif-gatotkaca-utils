@@ -1,0 +1,28 @@
+Before the run:  09:13:54 up 2 days, 12:43,  1 user,  load average: 5,11, 3,56, 2,69
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_channel.rs (target/release/build/adaptif-gatotkaca-utils/c9a04c9e7970635a/out/bench_treiber_channel-c9a04c9e7970635a)
+
+running 1 test
+test treiber_channel_vs_the_rest ... 
+throughput, M msgs/s (median of 5; 500000 u64 per producer, 1 consumer)
+producers        treiber    treiber 1:1  treiber b4096   treiber lifo   cb unbounded       cb b4096       std mpsc treiber b / cb b
+        1          44.33          44.22          44.26          38.34          27.97          42.07          29.70            1.05x
+        2         169.28              -          95.36          93.10          44.67          10.11          12.31            9.43x
+        3         148.09              -         155.17         215.79          44.48           7.55           9.08           20.55x
+        4         135.98              -         172.95         194.16          51.85           7.47          10.11           23.16x
+        5         129.39              -         175.71         177.46          41.07           7.36          11.88           23.87x
+        6         120.52              -         142.13         153.61          40.83           8.26          13.65           17.21x
+
+ping-pong round trip, microseconds (30000 round trips, best of 5 by p50)
+                       p50       p99       max
+         treiber       0.2       0.3      46.4
+     treiber 1:1       0.7       1.2      45.4
+   treiber b4096       0.2       0.3      48.3
+    treiber lifo       0.2       0.4      48.0
+    cb unbounded       0.3       0.7      50.5
+        cb b4096       0.2       0.3      52.0
+        std mpsc       7.2       9.8      54.5
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.92s
+

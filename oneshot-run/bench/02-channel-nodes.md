@@ -1,15 +1,133 @@
 # 02. Channel nodes: measurement of section 5
 
+Verdict: BACK (session 2, commit `77341b5`). One cell is slower twice by the page's protocol (rule P2, answer D11):
+`treiber b4096` with 4 producers, -3.6% after pairs 1-2 and -3.8% after the third pair, the new maximum below the
+old minimum each time. Its cause is the slab written on first use (N1/N2), not the send path: the same build with
+the slab written when the sender is created (vA) is back at the old numbers, and moving `take_fresh` off the inlined
+path (vB) changes nothing. The benchmark creates its senders before the clock starts, so 0.17.1 paid for writing
+the slab outside the measurement, and the lazy slab pays for it in the first 4096 sends of each sender, inside it.
+No lazy slab can avoid that, so by P2 that part is reverted and reported: the remedy is the unit without the lazy
+slab (only the registry link, N7, stays), measured below as vC and given in `target/relay/judge_nodes.md`
+(session 2).
+
+## Session 2: commit `77341b5` (lazy slab, chunk written whole)
+
+Measured 2026-12-04 by `judge_nodes` (session 2): the repository at `77341b5` (clean) built into
+`target/oneshot/new-target`, against `target/oneshot/base` (`8783c3f`, its own `target`), with
+`tests/bench_treiber_channel_nodes.rs` copied into the old copy for the runs and removed afterwards. Machine, build
+and commands as in session 1 below. Nothing else ran besides the desktop. The load averages in the raw files' first
+lines (0.7 to 5.5) come from the benchmarks' own threads, which ran back to back. Raw files:
+`raw/02-r2-<old|new>-<file>-<n>.txt` (the page's pairs) and `raw/02-r2-diag-<copy>-<round>.txt` (diagnosis).
+
+### `bench_treiber_channel`, the page's three pairs
+
+Same rules as session 1: a rate is slower when the new maximum is below the old minimum and the medians differ by
+more than 3%; a latency (p50, µs) is slower when the new minimum is above the old maximum and the medians differ
+by more than 3%.
+
+| cell | old runs 1, 2, 3 | new runs 1, 2, 3 | after pairs 1-2 | after pair 3 (all three) | verdict |
+|---|---|---|---|---|---|
+| treiber 1 prod. | 79.45, 41.91, 39.89 | 45.90, 93.34, 45.63 | +14.7%, no change | +9.5%, no change | no change |
+| treiber 2 prod. | 163.63, 169.02, 161.73 | 168.65, 166.36, 173.20 | +0.7%, no change | +3.1%, no change | no change |
+| treiber 3 prod. | 148.11, 146.37, 144.72 | 150.19, 141.91, 145.74 | -0.8%, no change | -0.4%, no change | no change |
+| treiber 4 prod. | 133.01, 134.16, 133.59 | 133.14, 133.60, 135.09 | -0.2%, no change | +0.0%, no change | no change |
+| treiber 5 prod. | 127.87, 129.59, 129.71 | 118.96, 129.58, 118.51 | -3.5%, no change | -8.2%, no change | no change |
+| treiber 6 prod. | 121.28, 121.27, 119.94 | 119.56, 119.89, 117.42 | -1.3%, no change | -1.4%, no change | no change |
+| treiber p50 µs | 0.2, 0.2, 0.7 | 0.2, 0.2, 0.7 | +0.0%, no change | +0.0%, no change | no change |
+| treiber 1:1 1 prod. | 77.37, 37.66, 43.47 | 42.53, 81.35, 44.77 | +7.7%, no change | +3.0%, no change | no change |
+| treiber 1:1 p50 µs | 0.4, 0.2, 0.5 | 0.2, 0.7, 0.3 | +50.0%, no change | -25.0%, no change | no change |
+| treiber b4096 1 prod. | 44.39, 43.59, 42.89 | 42.95, 44.68, 90.79 | -0.4%, no change | +2.5%, no change | no change |
+| treiber b4096 2 prod. | 94.95, 98.59, 95.01 | 99.56, 112.14, 96.76 | +9.4%, faster | +4.8%, no change | no change |
+| treiber b4096 3 prod. | 155.55, 157.89, 156.32 | 149.58, 152.04, 165.58 | -3.8%, slower | -2.7%, no change | no change |
+| treiber b4096 4 prod. | 175.42, 174.84, 173.43 | 167.06, 170.47, 168.15 | -3.6%, slower | -3.8%, slower | slower |
+| treiber b4096 5 prod. | 173.43, 173.33, 173.23 | 172.83, 171.50, 169.50 | -0.7%, no change | -1.1%, no change | no change |
+| treiber b4096 6 prod. | 141.83, 142.85, 141.64 | 141.09, 143.14, 144.39 | -0.2%, no change | +0.9%, no change | no change |
+| treiber b4096 p50 µs | 0.2, 0.2, 0.2 | 0.7, 0.2, 0.7 | +125.0%, no change | +250.0%, no change | no change |
+| treiber lifo 1 prod. | 38.52, 38.52, 38.30 | 39.10, 39.19, 81.94 | +1.6%, no change | +1.7%, no change | no change |
+| treiber lifo 2 prod. | 93.53, 91.63, 91.23 | 94.02, 94.01, 93.45 | +1.6%, no change | +2.6%, no change | no change |
+| treiber lifo 3 prod. | 213.01, 215.54, 214.56 | 218.00, 218.45, 210.09 | +1.8%, no change | +1.6%, no change | no change |
+| treiber lifo 4 prod. | 193.38, 194.78, 196.11 | 192.15, 195.31, 196.01 | -0.2%, no change | +0.3%, no change | no change |
+| treiber lifo 5 prod. | 179.66, 179.04, 178.80 | 174.94, 179.33, 181.10 | -1.2%, no change | +0.2%, no change | no change |
+| treiber lifo 6 prod. | 154.12, 151.78, 152.65 | 154.96, 154.45, 153.27 | +1.1%, no change | +1.2%, no change | no change |
+| treiber lifo p50 µs | 0.2, 0.2, 0.2 | 0.5, 0.2, 0.4 | +75.0%, no change | +100.0%, no change | no change |
+
+After pairs 1-2, `treiber b4096` with 3 producers (-3.8%) and with 4 (-3.6%) were slower. After the third pair,
+3 producers overlap the old runs again; 4 producers do not: 167.1 to 170.5 new against 173.4 to 175.4 old.
+`treiber lifo` with 3 producers, which sent the unit back in session 1, is now +1.6%. The b4096 p50 is bimodal
+(0.2 or 0.7 µs, in the baseline too) and not slower by the rule.
+
+### Diagnosis: `treiber b4096`, 3 and 4 producers
+
+Interleaved rounds, each copy in its own worktree and target folder (removed afterwards):
+
+| copy | what it is |
+|---|---|
+| old | `8783c3f` (0.17.1) |
+| new | `77341b5` |
+| vA | `77341b5`, plus `new_sender` writing the whole slab (as 0.17.1 did) before `take_fresh` hands it out |
+| vB | `77341b5` with `take_fresh` called at the start of `take_node_slow` (`#[inline]`), not inlined in `try_send` |
+| vC | `77341b5` without the lazy slab: 0.17.1's sender (`local` is the whole slab, written at creation) plus N7. The remedy |
+
+M msgs/s, rounds 1-5 (old, new, vA, vB) and rounds 6-9 (old, vC, new):
+
+| copy | b4096 3 prod.: min - max, median | b4096 4 prod.: min - max, median |
+|---|---|---|
+| old, rounds 1-5 | 154.14 - 158.26, 155.60 | 172.65 - 174.91, 174.29 |
+| new, rounds 1-5 | 149.32 - 165.59, 153.89 | 166.26 - 173.88, 170.48 |
+| vA, rounds 1-5 | 152.22 - 179.40, 155.02 | 169.33 - 175.70, 172.95 |
+| vB, rounds 1-5 | 150.76 - 154.50, 151.58 | 168.43 - 172.38, 170.61 |
+| old, rounds 6-9 | 154.96 - 175.67, 157.38 | 169.55 - 178.08, 172.01 |
+| vC, rounds 6-9 | 154.90 - 158.57, 155.46 | 172.43 - 178.31, 174.42 |
+| new, rounds 6-9 | 148.85 - 164.84, 151.16 | 168.55 - 170.80, 169.29 |
+
+Over every run of both sessions, the copies that write the slab when a sender is created have a b4096 median of
+155.7 (3 producers) and 174.0 (4 producers) for old (23 runs), and 156.7 and 173.4 for unit 1's `3589936`, session
+1's v2, vA and vC (26 runs). The copies with a lazy slab (`a54c476`, its variants v1, v3, v4, v5, `77341b5`, vB: 48
+runs) have 152.0 and 169.8: -2.4% to -3.0%. The loss follows the slab's first touch, not the code of the send (vA,
+vB).
+
+vC against old in rounds 6-9 showed `treiber` with 2 producers below the old range (153.2 to 163.2 against 167.1 to
+170.2, -4.7%). That is noise: vC's code is session 1's v2 (unit 1 plus N7, with a helper renamed), v2 measured 162.3
+to 171.3 on that cell, and old's own runs of it span 155.3 to 173.2 in this session. No other vC cell was slower.
+
+### `bench_treiber_channel_nodes` (same file in both copies)
+
+| measure | old run 1 | old run 2 | new run 1 | new run 2 | verdict |
+|---|---|---|---|---|---|
+| sender churn, slab 64, ns per round | 1199 | 1257 | 1075 | 1077 | faster |
+| sender churn, slab 4096, ns per round | 6852 | 6937 | 1091 | 1136 | faster |
+| sender churn, slab 65 536, ns per round | 89 811 | 90 084 | 1421 | 1462 | faster |
+| idle senders: 256 senders, one sending, M msgs/s | 48.85 | 77.42 | 49.65 | 50.02 | no change |
+| idle senders: 1 sender (control), M msgs/s | 48.23 | 47.72 | 90.96 | 44.98 | no change |
+
+The churn gains come from the lazy slab, and the remedy gives them up (vC creates a sender as 0.17.1 does).
+
+### `bench_treiber_channel_memory`
+
+Identical in both runs of each copy, and as in session 1: 64.8 KiB (old) and 64.9 KiB (new) per idle sender with 1
+producer, 1031.5 and 1031.8 KiB with 16. This file counts allocated bytes, so it cannot show first touch.
+
+### For the user
+
+Reverted under D11 / P2, against the page's N1: the lazy slab costs 2.4% to 3% in `treiber b4096` with 3 and 4
+producers on this machine, because the benchmark keeps sender creation out of the clock. What it saves: about 60 KiB
+of resident memory per idle sender with the default slab (64.6 to 4.6 KiB, session 1's probe below), and 1.1x
+(slab 64) to 63x (slab 65 536) on creating a sender, sending once and dropping it (table above). The code is in
+commit `77341b5` (`take_fresh`, the `fresh` fields of `GkSender`, the two first-touch tests) if that trade is
+wanted.
+
+## Session 1: commit `a54c476` (lazy slab and lazy chunks)
+
 Measured 2026-12-04 by the relay node `judge_nodes` (session 1), on the unit's commit `a54c476` (the "new" copy)
 against the old copy `target/oneshot/base` (commit `8783c3f`, 0.17.1).
 
-Verdict: BACK. One cell is slower twice (rule P2, answer D11): `treiber lifo` with 3 producers, -4.0% after pairs
-1-2 and -4.3% after the third pair, the new maximum below the old minimum each time. Its cause, found with variant
-builds: a grown chunk's nodes are written one at a time by `take_fresh` (N4), not in one pass when the chunk is
-grown. A variant that keeps the slab untouched until first use but writes a chunk whole when it grows (V5 below)
-shows no slower cell, and the slab's gains (sender churn, resident memory of an idle sender) stay.
+Session 1 verdict: BACK. One cell is slower twice (rule P2, answer D11): `treiber lifo` with 3 producers, -4.0% after
+pairs 1-2 and -4.3% after the third pair, the new maximum below the old minimum each time. Its cause, found with variant
+builds: a grown chunk's nodes are written one at a time by `take_fresh` (N4), not in one pass when the chunk is grown. A
+variant that keeps the slab untouched until first use but writes a chunk whole when it grows (V5 below) shows no slower
+cell, and the slab's gains (sender churn, resident memory of an idle sender) stay.
 
-## Machine and build
+### Machine and build
 
 The machine of `00-baseline.md`: AMD Ryzen 5 4600G, 6 cores / 12 threads, governor `performance`, 38 GiB, Linux
 7.0.0-44-generic, `rustc 1.100.0`. Release profile with Cargo's defaults, system allocator, no `RUSTFLAGS`, builds
@@ -20,7 +138,7 @@ Each copy builds into its own target folder: the old copy into `target/oneshot/b
 repository at `a54c476`, clean) into `target/oneshot/new-target`, the variants into their own worktrees' `target`.
 `tests/bench_treiber_channel_nodes.rs` was copied into the old copy for the runs and removed afterwards.
 
-## Commands
+### Commands
 
 In each copy, in the page's order (old channel, new channel, old nodes, new nodes, old memory, new memory), twice,
 then a third pair of `bench_treiber_channel` because cells were slower after two:
@@ -34,7 +152,7 @@ cargo test --release --test bench_treiber_channel_memory -- --ignored --nocaptur
 (new copy: the same with `CARGO_TARGET_DIR=target/oneshot/new-target`). Every run exited 0. Raw output:
 `raw/02-<old|new>-<file>-<n>.txt`, n = 1, 2 (and 3 for `bench_treiber_channel`).
 
-## `bench_treiber_channel`: the treiber columns and the ping-pong p50
+### `bench_treiber_channel`: the treiber columns and the ping-pong p50
 
 Throughput in M msgs/s (a rate: slower when the new maximum is below the old minimum and the medians differ by more
 than 3%); ping-pong p50 in µs (a latency: slower when the new minimum is above the old maximum and the medians differ
@@ -71,7 +189,7 @@ the third pair the two `b4096` cells overlap the old runs again (both are bimoda
 with 3 producers does not: 206.3 to 208.3 new against 213.7 to 216.0 old, and 213.5 to 216.3 in the baseline's two
 runs. No cell is faster by the rule.
 
-## Diagnosis: which part of the unit moves `treiber lifo`, 3 producers
+### Diagnosis: which part of the unit moves `treiber lifo`, 3 producers
 
 Interleaved runs of `bench_treiber_channel` (one copy after the other, rounds repeated), each copy in its own
 worktree and target folder, all removed afterwards. Raw: `raw/02-diag-<copy>-<round>.txt`.
@@ -109,7 +227,7 @@ chunk when it grows (v4 partly, v5 fully as 0.17.1 does) brings the cell back. I
 (5 runs each) shows no slower cell in any treiber column or p50; old against new in the same rounds shows `treiber
 lifo` 4 producers slower (-3.3%) and 3 producers at -1.5%.
 
-## `bench_treiber_channel_nodes` (new file; same file in both copies)
+### `bench_treiber_channel_nodes` (new file; same file in both copies)
 
 | measure | old run 1 | old run 2 | new run 1 | new run 2 | verdict |
 |---|---|---|---|---|---|
@@ -122,7 +240,7 @@ lifo` 4 producers slower (-3.3%) and 3 producers at -1.5%.
 The churn rounds use only the slab, so v5 keeps these numbers (not measured on v5). The 256-sender case shows no
 gain from the registry link sharing the outbox line on this machine.
 
-## `bench_treiber_channel_memory`
+### `bench_treiber_channel_memory`
 
 Heap bytes (what the memory hands out), identical in both runs of each copy: the treiber rows are unchanged within
 0.3 KiB (64.8 to 64.9 KiB per idle sender with 1 producer, 1031.5 to 1031.8 KiB with 16). This benchmark counts
@@ -133,7 +251,7 @@ from `/proc/self/statm` before and after creating them, first round in a fresh p
 senders on `3589936` (64.6 KiB per sender), 1172 KiB on `a54c476` (4.6 KiB per sender). Later rounds in the same
 process reuse memory that is already resident and say nothing.
 
-## The changelog lines with the numbers that held
+### The changelog lines with the numbers that held
 
 For the version of the unit that writes a chunk whole when it grows (V5; the next judge measures it again):
 
