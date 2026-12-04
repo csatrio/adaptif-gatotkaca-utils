@@ -1018,7 +1018,7 @@ the API docs.
 
 Measured on an AMD Ryzen 5 4600G (6 cores, 12 threads), Linux, release build, with
 `cargo test --release --test bench_treiber_oneshot -- --ignored --nocapture --test-threads=1`. Each number is the
-median of 5 runs; a latency is the run with the median p50.
+median of 5 rounds in one run; a latency is the round with the median p50.
 
 Calls (a `u64` request, the reply is the request plus one; 100,000 calls per client), thousand calls per second, and
 the round trip of one client in µs:
