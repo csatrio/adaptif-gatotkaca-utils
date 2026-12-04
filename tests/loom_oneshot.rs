@@ -18,6 +18,12 @@
 //! between the two, so no schedule puts the waiter there, and the fault is a use of freed memory, which loom does not
 //! track. `a_waiter_that_does_not_park_frees_the_slot_at_once` in `tests/treiber_oneshot_slot.rs` shows it under Miri.
 //!
+//! The handle models at the end run the same slot through `GkOneshotSender` and `GkOneshotReceiver`, on nodes of a
+//! `GkTreiberPool` in a counting memory: whichever end recycles the node sends it home, and the memory must be back at
+//! zero once the pool is dropped. A node recycled twice is a value or payload dropped twice (their loom `Arc`s), a node
+//! never recycled keeps the memory above zero. Loom cannot see the node's memory itself (plain memory): a touch after
+//! the recycle is Miri's to report, in `tests/treiber_oneshot.rs`, whose nodes come from the heap.
+//!
 //! ```sh
 //! RUSTFLAGS="--cfg gk_loom" cargo test --release --test loom_oneshot
 //! ```
@@ -25,7 +31,10 @@
 
 // ==== Import Definition ====
 
-use adaptif_gatotkaca_utils::{GkOneshotSlot, GkThreadWaiter, GkThreadWakeHandle, GkTreiberChannelError, GkWakeHandle};
+use adaptif_gatotkaca_utils::{
+    GkChannelMemory, GkHeapMemory, GkOneshotPool, GkOneshotReceiver, GkOneshotSlot, GkThreadWaiter, GkThreadWakeHandle,
+    GkTreiberChannelError, GkTreiberPoolConfig, GkWakeHandle,
+};
 
 use loom::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -33,6 +42,10 @@ use loom::{
 };
 
 use std::{
+    alloc::Layout,
+    future::Future,
+    pin::Pin,
+    ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Wake, Waker},
 };
@@ -442,4 +455,168 @@ fn a_close_races_the_abandon() {
         seen[usize::from(delivered)].fetch_add(1, Ordering::Relaxed);
     });
     assert_both_outcomes(&tally);
+}
+
+// ==== Handle models ====
+
+/// The heap, counting the blocks out. A `std` atomic: the count is the test's bookkeeping, not part of the protocol.
+#[derive(Clone, Default)]
+struct Blocks(std::sync::Arc<AtomicUsize>);
+
+impl Blocks {
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+// Safety: forwards to the heap.
+unsafe impl GkChannelMemory for Blocks {
+    fn allocate(&self, layout: Layout) -> Option<NonNull<u8>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        GkHeapMemory.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+        // Safety: forwarded from this function's contract.
+        unsafe { GkHeapMemory.deallocate(ptr, layout) }
+    }
+}
+
+/// A bounded pool of one oneshot node in `memory`, whose calls carry a `Value` each way.
+fn pool<K: GkWakeHandle>(memory: &Blocks) -> GkOneshotPool<Value, K, Value, Blocks> {
+    let config = GkTreiberPoolConfig::DEFAULT.with_slab_nodes(1).with_bounded(true);
+    GkOneshotPool::with_memory(config, memory.clone()).unwrap()
+}
+
+/// Polls `rx` once with `task`'s waker.
+fn poll_receiver(
+    rx: &mut GkOneshotReceiver<Value, Waker, Value>,
+    task: &std::sync::Arc<Task>,
+) -> Poll<Result<Value, GkTreiberChannelError>> {
+    let waker = Waker::from(task.clone());
+    Pin::new(rx).poll(&mut Context::from_waker(&waker))
+}
+
+/// `send` against `recv(GkThreadWaiter)`: the value arrives, and the receiver sends the node home.
+#[test]
+fn a_send_races_the_receive() {
+    check(|| {
+        let memory = Blocks::default();
+        let mut pool = pool::<GkThreadWakeHandle>(&memory);
+        let (tx, rx) = pool.oneshot(Value::new(1)).ok().unwrap();
+        let sender = thread::spawn(move || tx.send(Value::new(7)).is_ok());
+        let receiver = thread::spawn(move || rx.recv(&mut GkThreadWaiter).map(|value| value.0));
+        assert!(sender.join().unwrap());
+        assert_eq!(receiver.join().unwrap(), Ok(7));
+        drop(pool);
+        assert_eq!(memory.get(), 0, "the node did not come home");
+    });
+}
+
+/// `send` against the receiver's drop: `Ok` (the drop drops the value and recycles) or `Err(value)` (the sender
+/// recycles). Value and payload are dropped once (their loom `Arc`s), the node comes home once. Both outcomes occur.
+#[test]
+fn a_send_races_the_receivers_drop() {
+    let tally = delivered_tally();
+    let seen = tally.clone();
+    check(move || {
+        let memory = Blocks::default();
+        let mut pool = pool::<GkThreadWakeHandle>(&memory);
+        let (tx, rx) = pool.oneshot(Value::new(1)).ok().unwrap();
+        let sender = thread::spawn(move || match tx.send(Value::new(7)) {
+            Ok(()) => true,
+            Err(value) => {
+                assert_eq!(value.0, 7, "the value comes back unchanged");
+                false
+            }
+        });
+        let receiver = thread::spawn(move || drop(rx));
+        let delivered = sender.join().unwrap();
+        receiver.join().unwrap();
+        drop(pool);
+        assert_eq!(memory.get(), 0, "the node did not come home");
+        seen[usize::from(delivered)].fetch_add(1, Ordering::Relaxed);
+    });
+    assert_both_outcomes(&tally);
+}
+
+/// The sender's drop against `recv`: `DISCONNECTED`, and the receiver sends the node home.
+#[test]
+fn the_senders_drop_races_the_receive() {
+    check(|| {
+        let memory = Blocks::default();
+        let mut pool = pool::<GkThreadWakeHandle>(&memory);
+        let (tx, rx) = pool.oneshot(Value::new(1)).ok().unwrap();
+        let sender = thread::spawn(move || drop(tx));
+        let receiver = thread::spawn(move || rx.recv(&mut GkThreadWaiter).map(|value| value.0));
+        sender.join().unwrap();
+        assert_eq!(receiver.join().unwrap(), Err(GkTreiberChannelError::DISCONNECTED));
+        drop(pool);
+        assert_eq!(memory.get(), 0, "the node did not come home");
+    });
+}
+
+/// Both ends dropped at once: one of them sends the node home.
+#[test]
+fn both_ends_are_dropped() {
+    check(|| {
+        let memory = Blocks::default();
+        let mut pool = pool::<GkThreadWakeHandle>(&memory);
+        let (tx, rx) = pool.oneshot(Value::new(1)).ok().unwrap();
+        let sender = thread::spawn(move || drop(tx));
+        let receiver = thread::spawn(move || drop(rx));
+        sender.join().unwrap();
+        receiver.join().unwrap();
+        drop(pool);
+        assert_eq!(memory.get(), 0, "the node did not come home");
+    });
+}
+
+/// `send` against a poll of the receiver as a `Future`; a poll that got `Pending` waits for its task and polls again:
+/// `Ready(Ok)`, and the receiver sends the node home.
+#[test]
+fn a_send_races_the_future() {
+    check(|| {
+        let memory = Blocks::default();
+        let mut pool = pool::<Waker>(&memory);
+        let (tx, mut rx) = pool.oneshot(Value::new(1)).ok().unwrap();
+        let sender = thread::spawn(move || tx.send(Value::new(7)).is_ok());
+        let poller = thread::spawn(move || {
+            let task = Task::new();
+            let value = match poll_receiver(&mut rx, &task) {
+                Poll::Ready(value) => value,
+                Poll::Pending => {
+                    // Only a wake-up of this very task ends the wait: a lost one is a deadlock.
+                    task.wait();
+                    match poll_receiver(&mut rx, &task) {
+                        Poll::Ready(value) => value,
+                        Poll::Pending => panic!("woken, but the second poll found nothing"),
+                    }
+                }
+            };
+            value.map(|value| value.0)
+        });
+        assert!(sender.join().unwrap());
+        assert_eq!(poller.join().unwrap(), Ok(7));
+        drop(pool);
+        assert_eq!(memory.get(), 0, "the node did not come home");
+    });
+}
+
+/// `send` and `recv` race each other while the model's own thread drops the pool: the end that recycles sends the node
+/// home against the owner's drop, and whichever comes last frees the memory.
+#[test]
+fn the_node_comes_home_while_its_pool_is_dropped() {
+    check(|| {
+        let memory = Blocks::default();
+        let mut pool = pool::<GkThreadWakeHandle>(&memory);
+        let (tx, rx) = pool.oneshot(Value::new(1)).ok().unwrap();
+        let sender = thread::spawn(move || tx.send(Value::new(7)).is_ok());
+        let receiver = thread::spawn(move || rx.recv(&mut GkThreadWaiter).map(|value| value.0));
+        drop(pool);
+        assert!(sender.join().unwrap());
+        assert_eq!(receiver.join().unwrap(), Ok(7));
+        assert_eq!(memory.get(), 0, "the memory was not freed");
+    });
 }

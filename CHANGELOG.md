@@ -22,6 +22,14 @@
 - Added `GkOneshotSlot<T, K>`: the raw state machine of a oneshot, for a node of your own: one side completes it
   with a value (or closes it), the other takes the value, waits for it through a `GkWaiter`, polls for it, or
   abandons it. Each side learns from its last call whether the slot's memory is now its own.
+- Added the oneshot: `gk_oneshot()`, `gk_oneshot_with(payload)` and `GkTreiberPool::oneshot(payload)` make a
+  `GkOneshotSender` and a `GkOneshotReceiver` on one `GkOneshotNode`, which carries the payload to whoever answers
+  and has room for the answer. The node is a `TreiberNode`: push `sender.into_raw()` as a job of `GkTreiberMpmc`
+  (or a parking stack), or send the `GkOneshotSender` as a value through `GkTreiberChannel`, and wait on the
+  receiver: `recv(&mut waiter)` with any `GkWaiter`, `recv_timeout`, `try_recv`, or `.await` with `K = Waker`.
+  A job never run, a value never received and a dropped sender all end the wait with `DISCONNECTED`; a send
+  to a receiver that is gone hands the value back. From a pool a call allocates nothing, and the node goes home
+  when both ends are done.
 
 ## 0.17.1
 
