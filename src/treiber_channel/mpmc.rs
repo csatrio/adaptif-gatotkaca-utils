@@ -8,7 +8,9 @@
 //! - [`GkMpmcChain`]: what a worker gets from `try_reap`, an iterator over the jobs it runs.
 //!
 //! Jobs are intrusive: the job type implements [`TreiberNode`] and links through its own `next` field. The queue moves
-//! pointers only, so it never allocates per job and has no nodes to send home.
+//! pointers only, so it never allocates per job and has no nodes to send home. The jobs come from `Box` or, so a
+//! producer does not allocate either, from a [`GkTreiberPool`](crate::GkTreiberPool): its
+//! [`GkPoolBox::into_raw`](crate::GkPoolBox::into_raw) is the pointer to push.
 //!
 //! # A lane
 //!

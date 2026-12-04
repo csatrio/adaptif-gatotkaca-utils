@@ -20,6 +20,9 @@ protocols) as shown in [Testing your integration](#testing-your-integration).
 | A few runtime threads feed a pool of workers | `GkTreiberMpmc<N>` | 1 `SeqCst` CAS per push into its lane | the pool parks workers itself; see `has_work`, `shared_chains` |
 | `Arc` without the separate control block | `GkRefCounted<T>` | atomic inc/dec on a counter inside `T` | override `release` for arenas/slabs |
 | `HashMap<u64, V>` keyed by ids that are already well spread | `FastU64Map<V>` | no hashing | not for attacker-chosen keys (no hash flooding protection) |
+| Jobs without an allocation per job | `GkTreiberPool<N>` + `GkPoolBox<N>` | `alloc`: no atomic operation when warm; giving back: 1 CAS from any thread, none on the owner's | `drop_node` is `drop(GkPoolBox::from_raw(..))`; `shrink` after a burst |
+| To wait for the result of a job you sent | `GkOneshotNode` (`gk_oneshot_with`, `GkTreiberPool::oneshot`) | the transport's push, plus 1 CAS to complete | the node is the job (`into_raw`) or the value (`GkOneshotSender`); blocking, timeout, `try_recv` or `.await` |
+| To wait from a green thread or your own runtime | implement `GkWaiter` + `GkWakeHandle` | - | the waiting context keeps the waiter and gives away an owned handle |
 
 Rules of thumb:
 - Need to own and move plain values? Use `GkTreiberChannel`. Already have a struct you want queued without allocating?
@@ -61,7 +64,8 @@ impl TreiberNode for Job {
 }
 ```
 
-- Allocate nodes with `Box::into_raw` / `Box::leak`, or override `drop_node`.
+- Allocate nodes with `Box::into_raw` / `Box::leak`, or override `drop_node` (for nodes from a `GkTreiberPool` it is
+  `drop(GkPoolBox::from_raw(..))`: see "Pooled jobs").
 - A node may be in **one** stack/queue at a time. Pushing it again before it is taken back corrupts both chains.
 - Write the payload **before** pushing, with plain stores. The push publishes it (`Release`); the reap makes it
   visible (`Acquire`). Do not write to a node after pushing it.
@@ -263,12 +267,283 @@ t.join().unwrap();
 
 ### Worker pools: `GkTreiberMpmc`
 
-Producers take a lane (`queue.lane()`, one per producing thread, at most `max_lanes`), push intrusive jobs with
-`unsafe lane.push(NonNull<N>)`; workers call `queue.try_reap()` and iterate the returned chain. The queue never parks:
-your pool does. Handshake: a producer runs `fence(SeqCst)` after its push, then a relaxed load of the pool's sleeper
-count; a worker records itself there, runs `fence(SeqCst)`, then re-checks `has_work()` before parking. While
-`shared_chains() > 0`, park with a timeout of about `rescue_after` so stalled chains get rescued. At shutdown, `drain`
-takes every unrun job. Read the module docs of `treiber_channel::mpmc` before writing the pool's park/wake handshake.
+Producers take a lane (`queue.lane()`, one per producing thread, at most `max_lanes`), push intrusive jobs (from
+`Box`, or from a `GkTreiberPool` so producers don't allocate either) with `unsafe lane.push(NonNull<N>)`; workers
+call `queue.try_reap()` and iterate the returned chain. The queue never parks: your pool does. Handshake: a producer
+runs `fence(SeqCst)` after its push, then a relaxed load of the pool's sleeper count; a worker records itself there,
+runs `fence(SeqCst)`, then re-checks `has_work()` before parking. While `shared_chains() > 0`, park with a timeout of
+about `rescue_after` so stalled chains get rescued. At shutdown, `drain` takes every unrun job. Read the module docs
+of `treiber_channel::mpmc` before writing the pool's park/wake handshake.
+
+### Pooled jobs: `GkTreiberPool`
+
+One thread owns the pool (`alloc` and `free` take `&mut`; the pool is `Send`, not `Sync`). Any thread gives a node
+back by dropping its `GkPoolBox`. Jobs pushed into a queue travel as `GkPoolBox::into_raw` and come back with
+`from_raw`, so the node type's `drop_node` is `drop(GkPoolBox::from_raw(..))`.
+
+```rust
+use adaptif_gatotkaca_utils::{GkPoolBox, GkTreiberPool, GkTreiberPoolConfig};
+use adaptif_gatotkaca_utils::{GkTreiberPtr, GkTreiberStackIterator, TreiberNode};
+use std::{ptr::NonNull, sync::atomic::AtomicPtr, thread};
+
+struct Job {
+    next: AtomicPtr<Job>,
+    id: u64,
+}
+
+impl TreiberNode for Job {
+    type Value = u64;
+    fn next(&self) -> &AtomicPtr<Self> {
+        &self.next
+    }
+    fn value(&self) -> &u64 {
+        &self.id
+    }
+    // A node still queued when its stack, queue or iterator is dropped goes back to its pool.
+    unsafe fn drop_node(ptr: *mut Self) {
+        if let Some(job) = NonNull::new(ptr) {
+            // Safety: every node pushed was `GkPoolBox::into_raw`, and the stack hands it back once.
+            drop(unsafe { GkPoolBox::from_raw(job) });
+        }
+    }
+}
+
+let config = GkTreiberPoolConfig::DEFAULT.with_slab_nodes(64).with_grow_nodes(64);
+let mut pool = GkTreiberPool::<Job>::with_config(config).unwrap();
+let stack: AtomicPtr<Job> = GkTreiberPtr::new();
+for id in 0..200 {
+    // `Err(value)` only when bounded and every node is out, or when the memory refuses another block.
+    let Ok(job) = pool.alloc(Job { next: AtomicPtr::default(), id }) else { panic!("no node") };
+    stack.push_to_stack(GkPoolBox::into_raw(job).as_ptr());
+}
+assert_eq!(pool.allocated(), 256); // the slab of 64, grown three times by 64
+let sum = thread::scope(|s| {
+    // A consumer on another thread: each job it drops goes home with one compare-and-swap.
+    s.spawn(|| {
+        let mut sum = 0;
+        for job in stack.reap_all().iterator() {
+            // Safety: pushed as `GkPoolBox::into_raw`, reaped once.
+            let job = unsafe { GkPoolBox::from_raw(NonNull::new(job).unwrap()) };
+            sum += job.id;
+        }
+        sum
+    })
+    .join()
+    .unwrap()
+});
+assert_eq!(sum, (0..200).sum::<u64>());
+assert_eq!(pool.shrink(), 192); // after the burst: the grown blocks are all at home
+let job = pool.alloc(Job { next: AtomicPtr::default(), id: 0 }).ok().unwrap();
+pool.free(job); // on the owner's thread: no atomic operation
+```
+
+- `bounded` (`with_bounded(true)`): never grows; `alloc` hands the value back while all `slab_nodes` are out.
+- Boxes may outlive the pool; whoever gives the last one back frees the memory. `GkPoolBox::new(value)` makes a box
+  without a pool (its own heap block); it goes everywhere a pooled box goes.
+- `from_raw` needs the pointer `into_raw` gave (or the copy a stack or queue hands back), never one made from a
+  reference: the pool's header lies before the value.
+
+### A call and its reply: the oneshot
+
+`gk_oneshot()`, `gk_oneshot_with(payload)` and `GkTreiberPool::oneshot(payload)` (on a `GkOneshotPool`) make one
+`GkOneshotNode` and return its ends. The `GkOneshotSender` carries the payload to whoever answers and sends the one
+value; the `GkOneshotReceiver` stays with the caller. Through `GkTreiberChannel` the sender is the value sent; through
+`GkTreiberMpmc` (or a parking stack) the node is the job: push `sender.into_raw()`, and the worker calls `from_raw`.
+
+```rust
+use adaptif_gatotkaca_utils::{GkOneshotNode, GkOneshotPool, GkOneshotSender, GkThreadWaiter, GkThreadWakeHandle};
+use adaptif_gatotkaca_utils::{GkTreiberChannel, GkTreiberChannelError, GkTreiberMpmc, gk_oneshot};
+use std::thread;
+
+// Reply `u64`, woken through `GkThreadWakeHandle`, payload (the request) `u64`.
+type Call = GkOneshotSender<u64, GkThreadWakeHandle, u64>;
+let mut pool = GkOneshotPool::<u64, GkThreadWakeHandle, u64>::new(); // a pooled call allocates nothing
+
+// 1. Through the channel: the sender is the value.
+let channel = GkTreiberChannel::<Call>::new();
+let mut requests = channel.receiver().unwrap();
+let mut tx = channel.sender().unwrap(); // before the server starts: with no sender, `recv` is DISCONNECTED
+let server = thread::spawn(move || {
+    while let Ok(call) = requests.recv() {
+        let request = *call.payload();
+        let _ = call.send(request + 1); // `Err(reply)`: the caller gave up
+    }
+});
+let Ok((call, reply)) = pool.oneshot(41) else { panic!("no node") };
+assert!(tx.send(call).is_ok());
+assert_eq!(reply.recv(&mut GkThreadWaiter), Ok(42));
+drop(tx);
+server.join().unwrap();
+
+// 2. Through the job queue: the node is the job.
+let queue = GkTreiberMpmc::<GkOneshotNode<u64, GkThreadWakeHandle, u64>>::new();
+let mut lane = queue.lane().unwrap();
+let Ok((call, reply)) = pool.oneshot(20) else { panic!("no node") };
+// SAFETY: a node fresh from the pool, in no other queue; if never run, the queue's drop closes the call.
+unsafe { lane.push(call.into_raw()) };
+let worker = thread::spawn(move || loop {
+    let Some(jobs) = queue.try_reap() else {
+        thread::yield_now(); // a real pool parks: see "Worker pools"
+        continue;
+    };
+    for job in jobs {
+        // SAFETY: pushed as `into_raw` above, handed out once by the queue.
+        let call = unsafe { GkOneshotSender::from_raw(job) };
+        let request = *call.payload();
+        let _ = call.send(request * 2);
+    }
+    return;
+});
+assert_eq!(reply.recv(&mut GkThreadWaiter), Ok(40));
+worker.join().unwrap();
+
+// Every way a call can end without a reply is DISCONNECTED for the caller; a reply to a caller that left comes back.
+let (tx, rx) = gk_oneshot::<u64, GkThreadWakeHandle>();
+drop(tx);
+assert_eq!(rx.recv(&mut GkThreadWaiter), Err(GkTreiberChannelError::DISCONNECTED));
+let (tx, rx) = gk_oneshot::<u64, GkThreadWakeHandle>();
+drop(rx);
+assert!(tx.is_closed());
+assert_eq!(tx.send(1), Err(1));
+```
+
+- Endings: `send` then receive: `Ok(())` / `Ok(value)`. Sender dropped, job never run (its queue dropped), sender
+  never received (the channel's receiver dropped): the caller gets `DISCONNECTED`. Receiver dropped first: `send`
+  returns `Err(value)`. Receiver dropped after the reply arrived: its drop drops the reply. `recv_timeout` gives
+  `TIMEOUT` and may wait again.
+- The receiver: `recv(&mut waiter)` (consumes it), `recv_timeout`, `try_recv` (never waits), and `.await` when
+  `K = Waker` (`GkTaskThreadWaiter` lets an OS thread wait on the same type). After a value or `DISCONNECTED` it is
+  spent and the node went home.
+- The node goes home (pool or heap) when both ends are done, whichever end is last. Nodes outlive their pool.
+
+### A waiter for your runtime
+
+`GkWaiter` is how one context waits; `GkWakeHandle` is the owned value that wakes it. The context keeps the waiter
+and gives away a handle per wait. The waiter below runs other jobs on its own thread while it waits, and one of them
+answers; `std::thread::park` there would never return.
+
+```rust
+use adaptif_gatotkaca_utils::{GkWaiter, GkWakeHandle, gk_oneshot};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+struct Woken(Arc<AtomicBool>);
+
+impl GkWakeHandle for Woken {
+    // Any thread, at most once; waking a context that no longer waits must be harmless.
+    fn wake(self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct RunLoop {
+    jobs: VecDeque<Box<dyn FnOnce()>>,
+    woken: Arc<AtomicBool>,
+}
+
+impl GkWaiter for RunLoop {
+    type Handle = Woken;
+
+    // Green threads: return what makes the current green thread runnable again (its id, the run queue).
+    fn handle(&mut self) -> Woken {
+        self.woken.store(false, Ordering::Relaxed);
+        Woken(self.woken.clone())
+    }
+
+    // Green threads: switch to the scheduler until that handle was woken.
+    // Rule: return at once after an earlier wake-up, or by itself in bounded time. Returning early is fine.
+    fn wait(&mut self, _timeout: Option<Duration>) {
+        while !self.woken.load(Ordering::Acquire) {
+            let Some(job) = self.jobs.pop_front() else { return }; // nothing to run: the oneshot looks again
+            job();
+        }
+    }
+}
+
+let (tx, rx) = gk_oneshot::<u64, Woken>();
+let mut run_loop = RunLoop { jobs: VecDeque::new(), woken: Arc::default() };
+run_loop.jobs.push_back(Box::new(|| {})); // other work
+run_loop.jobs.push_back(Box::new(move || tx.send(7).unwrap()));
+assert_eq!(rx.recv(&mut run_loop), Ok(7));
+```
+
+### A oneshot slot in a node of your own: `GkOneshotSlot`
+
+`GkOneshotSlot<T, K>` is the state machine inside `GkOneshotNode`, for a node whose memory you manage. It owns no
+memory and frees none: each side learns from its last call whether the memory is now its own. Every function takes
+`*const Self` (the other side may free the slot as soon as a step is visible), so pass `&raw const (*node).slot`,
+never a reference.
+
+```rust
+use adaptif_gatotkaca_utils::{GkOneshotSlot, GkThreadWaiter, GkThreadWakeHandle};
+use std::thread;
+
+struct Request {
+    question: u64,
+    answer: GkOneshotSlot<u64, GkThreadWakeHandle>,
+}
+
+/// The request's address, to cross threads; the slot says who may use it when.
+struct Raw(*mut Request);
+// SAFETY: the node is only used as the slot's roles allow (`u64` and the handle are `Send`).
+unsafe impl Send for Raw {}
+impl Raw {
+    fn get(self) -> *mut Request {
+        self.0
+    }
+}
+
+fn answer(raw: Raw) {
+    let request = raw.get();
+    // SAFETY: valid until this side completes; the completing side reads the question before that.
+    let question = unsafe { (*request).question };
+    // SAFETY: the one completing side, once.
+    match unsafe { GkOneshotSlot::complete(&raw const (*request).answer, question + 1) } {
+        // Delivered: the waiting side frees the request; don't touch it again.
+        Ok(()) => {}
+        // SAFETY: abandoned first, so the memory is this side's, and nothing else uses it.
+        Err(_) => drop(unsafe { Box::from_raw(request) }),
+    }
+}
+
+// A call answered on another thread: the waiting side frees after `Ok` (or DISCONNECTED).
+let request = Box::into_raw(Box::new(Request { question: 41, answer: GkOneshotSlot::new() }));
+let server = thread::spawn({
+    let raw = Raw(request);
+    move || answer(raw)
+});
+// SAFETY: the one waiting side; it takes once.
+let got = unsafe { GkOneshotSlot::wait(&raw const (*request).answer, &mut GkThreadWaiter, None) };
+assert_eq!(got, Ok(42));
+// SAFETY: after `Ok` the memory is the waiting side's, and the completing side is done with it.
+drop(unsafe { Box::from_raw(request) });
+server.join().unwrap();
+
+// The waiting side gives up first: `abandon` says the completing side frees.
+let request = Box::into_raw(Box::new(Request { question: 1, answer: GkOneshotSlot::new() }));
+// SAFETY: the one waiting side, once, and nothing after it.
+let left = unsafe { GkOneshotSlot::abandon(&raw const (*request).answer) };
+assert!(left.completer_owns && left.value.is_none());
+answer(Raw(request)); // `complete` returns `Err`: `answer` frees the request
+```
+
+Who frees the memory, after each answer:
+
+| Call | Returns | The memory is then |
+|---|---|---|
+| `complete(value)` | `Ok(())` | the waiting side's (it may already be freed: don't touch the slot) |
+| `complete(value)` | `Err(value)` | the completing side's (the waiting side abandoned) |
+| `close()` | `true` / `false` | the waiting side's / the completing side's |
+| `try_take`, `wait`, `poll_take` | a value or `DISCONNECTED` | the waiting side's |
+| `try_take`, `wait`, `poll_take` | `Ok(None)`, `TIMEOUT`, `Pending` | nobody's yet: the call is still open |
+| `abandon()` | `completer_owns: true` | the completing side's, when its `complete` / `close` returns `Err` / `false` |
+| `abandon()` | `completer_owns: false` | the waiting side's (the answer had come; `value` holds a reply not taken) |
 
 ### `GkRefCounted` and `FastU64Map`
 
@@ -291,6 +566,10 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
 | `TreiberStackIterator::from_head` only on a chain you own (reaped, or from `into_remaining`) | data race |
 | Follow a freshly reaped chain with `TreiberStackIterator` or after `reverse_in_place`, not with your own `next` loop | a link may be a copy of a pointer to a freed node (use after free by the language's rules) |
 | Clear a level-triggered signal *before* `try_park` | lost wake-up, consumer sleeps forever |
+| `GkPoolBox::from_raw` only on a pointer from `GkPoolBox::into_raw` (or its copy handed back by a stack or queue), once; never one made from a reference | the pool's header is out of the pointer's reach: undefined behaviour |
+| One completing side and one waiting side per `GkOneshotSlot` | a value written or taken twice |
+| After `complete` returned `Ok`, `close` returned `true` or `abandon` returned `completer_owns`, don't touch the slot | use after free |
+| A `GkWaiter::wait` returns at once after an earlier wake-up, or by itself in bounded time | the wait never ends |
 | Never rely on `is_empty`, `is_parked`, `len` for correctness | they are `Relaxed` hints: use `reap` to see data |
 | `unsafe` calls need a `// SAFETY:` comment stating which of the above holds | review cannot check your reasoning |
 
@@ -306,6 +585,11 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
 | dropping the receiver | takes each list with one swap and never waits for a sender's send or wake-up; runs the `Drop` of the values it did not hand out. It frees memory too, so with `GkRegionMemory` it takes the same spin lock |
 | `GkTreiberMpmc` push / `try_reap` | never wait, never allocate |
 | `GkRegionMemory` allocation | spin lock, slow paths only |
+| `GkTreiberPool::alloc` / `free` | never wait; `alloc` allocates only to grow (and takes the inbox with one swap when its private list is empty) |
+| giving a `GkPoolBox` back from another thread (its drop) | lock-free (CAS retry loop) |
+| `GkOneshotSender::send` | never waits for the receiver; runs the handle's `wake` (user code) on the sender's thread |
+| `GkOneshotReceiver::recv`, `recv_timeout` | block through their `GkWaiter`, after a few spin steps; besides that, spin only while the sender is between taking the handle and publishing the value (a few instructions, no user code) |
+| `GkOneshotReceiver::try_recv`, `poll` (`.await`) | never wait |
 
 ## Testing your integration
 
@@ -319,6 +603,9 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
   `loom::sync`/`loom::thread`/`loom::cell::UnsafeCell` in the model and put payloads in a loom `UnsafeCell` so missing
   synchronisation is reported. A lost wake-up shows up as a loom deadlock. See `tests/loom_parking.rs` in the
   repository for a complete model, including a deliberately wrong one.
+- `--cfg gk_loom` switches `GkTreiberPool` and the oneshot (`GkOneshotSlot`, its node and ends) to loom atomics too.
+  A waiter in a model is `GkThreadWaiter` (it parks through loom's threads there) or one built on loom's `Mutex`
+  and `Condvar`; see `tests/loom_oneshot.rs` and `tests/loom_pool.rs`.
 - A loom deadlock aborts the process while unwinding, so `#[should_panic]` cannot test a "must fail" model; run it in a
   child process (see `clearing_after_park_loses_a_wakeup`).
 
@@ -355,6 +642,9 @@ takes every unrun job. Read the module docs of `treiber_channel::mpmc` before wr
   again, and show that it fails without the fix. Call `treiber_stack::reverse_chain`, not the trait's
   `reverse_in_place`, which a node type can override.
 - The auto traits of the public types are pinned in `tests/auto_traits.rs`. A private field can change them.
+- A function after whose last step the other side may free the object takes `*const Self`, never `&self`
+  (`GkOneshotSlot`, the pool's give-back): a reference argument must stay valid until the function returns.
+- `just loom` and `just miri` list their test files by name: a new test file is added to the recipe.
 - Every public item has a doc comment; every `unsafe fn` has `# Safety`; every `unsafe` block says why it holds.
 - Record changes in `CHANGELOG.md` under the next version; bump `version` in `Cargo.toml` and the README's install
   line together.
