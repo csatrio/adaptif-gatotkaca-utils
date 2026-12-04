@@ -799,8 +799,9 @@ impl<N, M: GkChannelMemory> Drop for GkTreiberPool<N, M> {
         // D1. Safety: the private list is the owner's.
         let mut at_home = self.fresh_left + unsafe { count_chain(self.local) };
         // D2. From now on a returning block sees `orphan()` and releases a count instead. AcqRel: Acquire pairs with
-        // the returns' Release (the taken chain is ours); Release publishes the owner's last write to `chunks` to
-        // whoever frees.
+        // the returns' Release (the taken chain is ours, and no return still writes a block of it). The Release half
+        // alone reaches no one, since returns read `orphan()` with `Relaxed`: the owner's last write to `chunks` reaches
+        // whoever frees through D3's AcqRel `fetch_add`, which the freeing `fetch_sub` reads.
         // Safety: the shared state lives while the owner does; the swapped chain is ours.
         at_home += unsafe { count_chain((*home).inbox.swap(orphan(), Ordering::AcqRel)) };
         // D3. Blocks out each owe one count. A return that saw `orphan()` before this may have taken the count below

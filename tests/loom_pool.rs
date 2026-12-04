@@ -10,7 +10,9 @@
 //! Limits:
 //! - The blocks are plain memory and their links `std` atomics: loom does not see an access to them, so an ordering
 //!   that only orders those accesses (the `Release` of a return, the `AcqRel` of the owner's drop) has its written
-//!   reason in `pool.rs` and Miri's runs behind it, not these models.
+//!   reason in `pool.rs` and Miri's runs behind it, not these models. Measured with Miri's default seed: a `Relaxed`
+//!   return makes `many_threads_give_back_to_one_pool` report a data race, a `Relaxed` swap in the drop
+//!   `the_pool_is_dropped_while_its_boxes_come_home` (both in `tests/treiber_pool.rs`); these models pass either way.
 //! - At most 3 preemptions per execution (like the other models), `LOOM_MAX_PREEMPTIONS` sets another bound.
 //!
 //! ```sh
