@@ -109,6 +109,7 @@
 pub mod channel_memory;
 pub mod channel_waker;
 pub mod mpmc;
+pub mod pool;
 #[cfg(all(test, not(gk_loom)))]
 mod registry_tests;
 #[cfg(all(test, not(gk_loom)))]

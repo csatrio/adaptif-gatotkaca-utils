@@ -114,6 +114,14 @@ auto_traits! {
     TreiberStackIterator<Job>:     [true,  false, true,  true,  true];
 }
 
+// New in 0.18.0.                   [Send,  Sync,  Unpin, UnwindSafe, RefUnwindSafe]
+auto_traits! {
+    GkTreiberPoolConfig:           [true,  true,  true,  true,  true];
+    GkTreiberPool<Job>:            [true,  false, true,  true,  false];
+    GkTreiberPool<Job, GkRegionMemory>: [true, false, true, true, false];
+    GkPoolBox<Job>:                [true,  true,  true,  true,  true];
+}
+
 /// What a user writes, and what stopped compiling when the two types lost `UnwindSafe`.
 #[test]
 fn a_sender_and_a_receiver_can_cross_catch_unwind() {

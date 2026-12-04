@@ -17,8 +17,8 @@
 //! a lane reap, only the one pushed last keeps it (the reversal makes the others again).
 
 use crate::{
-    GkParkingStack, GkTreiberMpmc, GkTreiberMpmcConfig, GkTreiberPtr, GkTreiberStackIterator, TreiberNode, TreiberQueue,
-    TreiberStackIterator,
+    GkParkingStack, GkPoolBox, GkTreiberMpmc, GkTreiberMpmcConfig, GkTreiberPool, GkTreiberPoolConfig, GkTreiberPtr,
+    GkTreiberStackIterator, TreiberNode, TreiberQueue, TreiberStackIterator,
 };
 
 use std::{
@@ -44,6 +44,7 @@ pub(crate) enum Point {
     MpmcPush,
     MpmcGiveBack,
     MpmcSlotClaim,
+    PoolGiveBack,
 }
 
 /// What a thread that is to be stopped has set for itself.
@@ -664,4 +665,57 @@ fn a_slot_claim_of_a_later_chain_at_a_reused_address_puts_the_claimed_pointer_ba
     assert_eq!(run(stopped.resume().0), 0);
     assert_eq!(run(later.next().unwrap()), 3);
     assert_eq!(later.next(), None);
+}
+
+// ==== The node pool ====
+
+/// The value of a pool node, aligned as the jobs above, so a chunk of one block has a size and alignment of its own.
+#[repr(align(32))]
+#[derive(Debug)]
+struct Slot(u64);
+
+/// Where a box's value lives.
+fn place(node: &GkPoolBox<Slot>) -> usize {
+    (&**node as *const Slot).addr()
+}
+
+/// Box A is dropped and its block becomes the inbox head. The return of box B loads A, writes it into B's link and
+/// stops. The owner's `shrink` takes the inbox and frees A's chunk; the owner grows a chunk at A's address and drops a
+/// box of it (C), which becomes the head. The stopped compare-and-swap then succeeds over C, with a link copied from
+/// the pointer to the freed A. The owner's next two allocations take B and then follow its link to C, and write
+/// through it: the link must be made again from its address.
+#[test]
+#[ignore = "needs Miri with forced address reuse; run by `just miri`"]
+fn a_pool_return_over_a_block_at_a_reused_address_leaves_a_usable_link() {
+    // Every chunk holds one block.
+    let config = GkTreiberPoolConfig::DEFAULT.with_slab_nodes(0).with_grow_nodes(1);
+    let mut pool = GkTreiberPool::<Slot>::with_config(config).unwrap();
+    let a = pool.alloc(Slot(0)).unwrap();
+    let b = pool.alloc(Slot(1)).unwrap();
+    let (address, returned) = (place(&a), place(&b));
+    // Dropped, not freed: the block goes to the inbox and becomes its head.
+    drop(a);
+
+    let stopped = Stopped::spawn(Point::PoolGiveBack, move || drop(b));
+    stopped.wait();
+    assert_eq!(pool.shrink(), 1, "A's chunk was not freed");
+    // Which freed block an allocation gets is the allocator's choice: grow until a chunk is at A's address, and keep
+    // the others until the end.
+    let mut others = Vec::new();
+    let reused = loop {
+        let candidate = pool.alloc(Slot(2)).unwrap();
+        if place(&candidate) == address {
+            break candidate;
+        }
+        others.push(candidate);
+        assert!(others.len() < 64, "the address was never reused, so this run shows nothing");
+    };
+    drop(reused);
+    stopped.resume();
+
+    let first = pool.alloc(Slot(3)).unwrap();
+    let second = pool.alloc(Slot(4)).unwrap();
+    assert_eq!((place(&first), place(&second)), (returned, address));
+    assert_eq!((first.0, second.0), (3, 4));
+    drop((first, second, others, pool));
 }

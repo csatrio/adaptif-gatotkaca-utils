@@ -9,6 +9,12 @@
   the other handles.
 - The receiver reads one cache line per sender when it looks for jobs, not two: the link of its list of senders
   now sits beside the outbox head.
+- Added `GkTreiberPool<N, M>` and `GkPoolBox<N>`: a pool of nodes for intrusive jobs. One thread owns the pool and
+  allocates from a private list with no atomic operation; any thread gives a node back with one compare-and-swap
+  (dropping the box does it); `free` on the owner's thread needs none. It starts with one block of `slab_nodes`,
+  grows by blocks of `grow_nodes` (or refuses, when `bounded`), and `shrink` frees the blocks whose nodes are all
+  at home. Nodes may outlive the pool. `GkPoolBox::into_raw` / `from_raw` carry a node through `GkTreiberMpmc`,
+  the parking stacks or a plain stack; `TreiberNode::drop_node` for such a node is `drop(GkPoolBox::from_raw(..))`.
 
 ## 0.17.1
 
