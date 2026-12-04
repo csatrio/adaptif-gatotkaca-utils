@@ -316,14 +316,19 @@ fn a_closed_slot_disconnects_the_waiter() {
 
 // ==== Abandoning ====
 
-/// A2 then C4: the abandon hands the memory to the completer, whose completion gets its value back.
+/// A2 then C4: the abandon hands the memory to the completer, which `is_abandoned` tells, and whose completion gets its
+/// value back.
 #[test]
 fn a_completion_after_the_abandon_keeps_its_value() {
     let slot = Slot::<String>::new();
+    // Safety: the completing side, before it completes.
+    assert!(!unsafe { GkOneshotSlot::is_abandoned(slot.get()) });
     // Safety: the waiting side, which calls nothing afterwards.
     let left = unsafe { GkOneshotSlot::abandon(slot.get()) };
     assert!(left.completer_owns);
     assert!(left.value.is_none() && left.handle.is_none());
+    // Safety: the completing side, before it completes; the memory is its own now.
+    assert!(unsafe { GkOneshotSlot::is_abandoned(slot.get()) }, "the completer can skip the work");
     // Safety: the one completion.
     assert_eq!(unsafe { GkOneshotSlot::complete(slot.get(), "late".to_string()) }, Err("late".to_string()));
     // Safety: abandoned, so the completing side owns the memory.

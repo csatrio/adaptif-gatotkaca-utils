@@ -197,6 +197,18 @@ fn complete_or_free<K: GkWakeHandle>(slot: Slot<K>, n: u64) -> bool {
     }
 }
 
+/// How many executions ended delivered (`[1]`) and abandoned first (`[0]`). `std` types, which outlive the model's
+/// closure: a model of a race whose executions all end one way has not raced.
+fn delivered_tally() -> std::sync::Arc<[AtomicUsize; 2]> {
+    std::sync::Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)])
+}
+
+/// Fails unless both outcomes of [`delivered_tally`] occurred.
+fn assert_both_outcomes(tally: &[AtomicUsize; 2]) {
+    let [abandoned, delivered] = [0, 1].map(|i| tally[i].load(Ordering::Relaxed));
+    assert!(abandoned > 0 && delivered > 0, "one outcome only: {delivered} delivered, {abandoned} abandoned first");
+}
+
 // ==== Models ====
 
 /// `complete` against `wait(None)`: the value arrives; a lost wake-up is a deadlock.
@@ -314,10 +326,12 @@ fn a_completion_races_a_second_poll() {
 }
 
 /// `complete` against `abandon`, nothing registered: either the completer is told `Err` and owns the slot, or it
-/// delivered and the abandon returns the value. The slot is freed once, by its owner.
+/// delivered and the abandon returns the value. The slot is freed once, by its owner. Both outcomes occur.
 #[test]
 fn a_completion_races_the_abandon() {
-    check(|| {
+    let tally = delivered_tally();
+    let seen = tally.clone();
+    check(move || {
         let slot = Slot::<GkThreadWakeHandle>::new();
         let completer = thread::spawn(move || complete_or_free(slot, 7));
         let waiter = thread::spawn(move || {
@@ -337,13 +351,18 @@ fn a_completion_races_the_abandon() {
             (!delivered && completer_owns && value.is_none()) || (delivered && !completer_owns && value == Some(7)),
             "delivered {delivered}, completer_owns {completer_owns}, value {value:?}"
         );
+        seen[usize::from(delivered)].fetch_add(1, Ordering::Relaxed);
     });
+    assert_both_outcomes(&tally);
 }
 
-/// `complete` against a poll and then `abandon`: as above, and the registered handle is woken or returned, once.
+/// `complete` against a poll and then `abandon`: as above, and the registered handle is woken or returned, once. Both
+/// outcomes occur.
 #[test]
 fn a_completion_races_the_abandon_of_a_registered_waiter() {
-    check(|| {
+    let tally = delivered_tally();
+    let seen = tally.clone();
+    check(move || {
         let slot = Slot::<Waker>::new();
         let completer = thread::spawn(move || complete_or_free(slot, 7));
         let waiter = thread::spawn(move || {
@@ -380,13 +399,17 @@ fn a_completion_races_the_abandon_of_a_registered_waiter() {
         if returned + task.wakes() == 0 {
             assert!(delivered && value == Some(7), "a handle neither woken nor returned: only if the poll took the value");
         }
+        seen[usize::from(delivered)].fetch_add(1, Ordering::Relaxed);
     });
+    assert_both_outcomes(&tally);
 }
 
-/// `close` against `abandon`: `close`'s answer and `completer_owns` agree; the slot is freed once.
+/// `close` against `abandon`: `close`'s answer and `completer_owns` agree; the slot is freed once. Both outcomes occur.
 #[test]
 fn a_close_races_the_abandon() {
-    check(|| {
+    let tally = delivered_tally();
+    let seen = tally.clone();
+    check(move || {
         let slot = Slot::<GkThreadWakeHandle>::new();
         let closer = thread::spawn(move || {
             // Safety: the one completion.
@@ -412,5 +435,7 @@ fn a_close_races_the_abandon() {
         let delivered = closer.join().unwrap();
         let completer_owns = waiter.join().unwrap();
         assert_ne!(delivered, completer_owns);
+        seen[usize::from(delivered)].fetch_add(1, Ordering::Relaxed);
     });
+    assert_both_outcomes(&tally);
 }
