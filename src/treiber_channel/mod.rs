@@ -7,7 +7,8 @@
 //! - `outbox`: filled nodes submitted to the receiver. The owner pushes, the receiver takes the whole chain.
 //!
 //! A sender takes a node from `local`, else takes the whole `inbox` into `local`, else grows. Each thread channel
-//! starts with one slab of [`GkTreiberChannelConfig::slab_nodes`] nodes, so a warm sender never allocates. An unbounded
+//! starts with one slab of [`GkTreiberChannelConfig::slab_nodes`] nodes, so a warm sender never allocates. A node is
+//! first written when it is first used, so a sender that sends little touches little of its slab. An unbounded
 //! sender that runs out grows by a whole chunk of [`GkTreiberChannelConfig::grow_nodes`] nodes in one allocation, never
 //! one node at a time. Like a `Vec`, it keeps what it grew into (no allocate / free churn under bursts) until it is
 //! dropped, or until [`GkSender::shrink`] frees the chunks whose nodes are all at home.
@@ -452,22 +453,6 @@ struct GkJobNode<T, M: GkChannelMemory> {
     payload: MaybeUninit<T>,
 }
 
-/// Writes `len` empty nodes at `base`, chained `base[0] -> base[1] -> ... -> tail`. Returns `base` (or
-/// `tail` when `len` is 0).
-///
-/// # Safety
-/// `base` must be valid for writes of `len` nodes that nothing else references.
-unsafe fn link_nodes<T, M: GkChannelMemory>(base: *mut GkJobNode<T, M>, len: usize, tail: *mut GkJobNode<T, M>) -> *mut GkJobNode<T, M> {
-    for i in 0..len {
-        // Safety: `i` is inside the block; `i + 1` is at most one past the end.
-        unsafe {
-            let next = if i + 1 < len { base.add(i + 1) } else { tail };
-            base.add(i).write(GkJobNode { next: Link::new(next), payload: MaybeUninit::uninit() });
-        }
-    }
-    if len == 0 { tail } else { base }
-}
-
 /// Header of a block of `len` nodes an unbounded sender grew into; the nodes follow it in the same allocation.
 struct GkChunk {
     next: *mut GkChunk,
@@ -640,12 +625,15 @@ unsafe fn return_orphaned<T, M: GkChannelMemory>(channel: *const GkThreadChannel
 
 // ==== Thread Channel Definition ====
 
-/// The outbox head and the owner-gone flag share a cache line: the receiver reads the flag right after the head.
+/// The outbox head, the owner-gone flag and the registry link share a cache line: the receiver reads all three
+/// when it visits a sender, and writes the link only when a sender joins or leaves its list.
 struct GkOutbox<T, M: GkChannelMemory> {
     /// Submitted nodes: the owner pushes, the receiver takes the chain. Or a state: `parked()` or `closed()`.
     head: AtomicPtr<GkJobNode<T, M>>,
     /// Set by the owner's drop, after its last push.
     gone: AtomicBool,
+    /// Link in the registry stack, then in the receiver's private list.
+    registry_next: Link<GkThreadChannel<T, M>>,
 }
 
 /// The shared stacks of one producing thread (`local` lives in its [`GkSender`]).
@@ -653,8 +641,6 @@ struct GkThreadChannel<T, M: GkChannelMemory> {
     /// Empty nodes coming home from the receiver; `orphan()` once the owner is gone.
     inbox: CachePadded<AtomicPtr<GkJobNode<T, M>>>,
     outbox: CachePadded<GkOutbox<T, M>>,
-    /// Link in the registry stack, then in the receiver's private list.
-    registry_next: Link<GkThreadChannel<T, M>>,
     /// Counts still owed after the owner is gone; see the module docs.
     pending: AtomicIsize,
     /// The slab (`slab_len` nodes), freed with the channel.
@@ -672,7 +658,7 @@ impl<T, M: GkChannelMemory> TreiberNode for GkThreadChannel<T, M> {
 
     #[inline(always)]
     fn next(&self) -> &Link<Self> {
-        &self.registry_next
+        &self.outbox.registry_next
     }
 
     fn value(&self) -> &() {
@@ -701,13 +687,18 @@ unsafe fn release<T, M: GkChannelMemory>(channel: *const GkThreadChannel<T, M>, 
 /// Allocates a thread channel with a slab of `slab_len` nodes, which are still uninitialised. `None`, with nothing
 /// allocated, if the memory is exhausted.
 fn alloc_channel<T, M: GkChannelMemory>(memory: &M, slab_len: usize) -> Option<*mut GkThreadChannel<T, M>> {
+    // The receiver's visit to a sender reads one cache line: the outbox head, the flag and the link.
+    const { assert!(size_of::<GkOutbox<T, M>>() <= 64) };
     let slab = alloc_slab::<T, M>(memory, slab_len)?;
     let channel = GkThreadChannel {
         inbox: CachePadded::new(AtomicPtr::new(ptr::null_mut())),
         // Parked from the start: the receiver may be asleep before it has ever seen this sender, so the first push must
         // wake it.
-        outbox: CachePadded::new(GkOutbox { head: AtomicPtr::new(parked()), gone: AtomicBool::new(false) }),
-        registry_next: Link::new(ptr::null_mut()),
+        outbox: CachePadded::new(GkOutbox {
+            head: AtomicPtr::new(parked()),
+            gone: AtomicBool::new(false),
+            registry_next: Link::new(ptr::null_mut()),
+        }),
         pending: AtomicIsize::new(0),
         slab,
         slab_len,
@@ -853,7 +844,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkShared<T, W, M> {
         // marker is never replaced, and the channel was not published.
         while head != closed() {
             // Safety: the channel is ours until the CAS publishes it.
-            unsafe { (*channel).registry_next.store(head, Ordering::Relaxed) };
+            unsafe { (*channel).outbox.deref().registry_next.store(head, Ordering::Relaxed) };
             #[cfg(all(test, not(gk_loom)))]
             registry_tests::before_registry_claim();
             // Release publishes the initialised channel to the receiver's Acquire swap.
@@ -885,7 +876,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkShared<T, W, M> {
         // BRANCH: one iteration per taken channel; none if the registry was empty or closed
         while !channel.is_null() && channel != closed() {
             // Safety: a taken channel is valid, and its link is the taker's now.
-            let link = unsafe { &(*channel).registry_next };
+            let link = unsafe { &(*channel).outbox.deref().registry_next };
             // The address is of a live channel (or zero), and `register` exposed that channel's pointer.
             let next = ptr::with_exposed_provenance_mut(link.load(Ordering::Relaxed).addr());
             link.store(next, Ordering::Relaxed);
@@ -910,7 +901,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkShared<T, W, M> {
         // BRANCH: one iteration per channel that the receiver never saw
         while !channel.is_null() && channel != closed() {
             // Safety: each registered channel is retired exactly once; read the link before releasing it.
-            let next = unsafe { (*channel).registry_next.load(Ordering::Relaxed) };
+            let next = unsafe { (*channel).outbox.deref().registry_next.load(Ordering::Relaxed) };
             unsafe { retire(channel) };
             channel = next;
         }
@@ -1103,9 +1094,6 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
             unsafe { free_channel(channel) };
             return Err(GkTreiberChannelError::OUT_OF_MEMORY);
         };
-        // The channel exists first, so the slab is built and chained into the local list in one pass.
-        // Safety: the slab is fresh and holds `nodes` nodes.
-        let local = unsafe { link_nodes((*channel).slab, nodes, ptr::null_mut()) };
         // Counted first, so a receiver that knows the channel does not see a disconnect.
         self.shared.senders.fetch_add(1, Ordering::Relaxed);
         // Safety: the channel is initialised and ours; it stays valid until its counts are released.
@@ -1121,7 +1109,11 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
         }
         Ok(GkSender {
             channel,
-            local,
+            local: ptr::null_mut(),
+            // Safety: the channel was just allocated and is ours. With `nodes == 0` the slab pointer is dangling and is
+            // never read (`fresh_left == 0`).
+            fresh: unsafe { (*channel).slab },
+            fresh_left: nodes,
             // Safety: `alloc_value` never returns null.
             cell: unsafe { NonNull::new_unchecked(cell) },
             allocated: nodes,
@@ -1201,6 +1193,10 @@ pub struct GkSender<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeapMe
     channel: *const GkThreadChannel<T, M>,
     /// Empty nodes ready to fill; only this sender touches them.
     local: *mut GkJobNode<T, M>,
+    /// Nodes this sender never used: `fresh_left` of them, from `fresh` on, in the slab or in the chunk grown last.
+    /// Their memory is untouched until they are handed out, one at a time, before the inbox is looked at.
+    fresh: *mut GkJobNode<T, M>,
+    fresh_left: usize,
     /// This sender's own task cell, swapped for the receiver's when it wakes a task (see [`wake_slot`]).
     cell: NonNull<GkTaskCell>,
     /// Nodes this thread channel owns (slab + chunks), at home or away.
@@ -1261,10 +1257,12 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
             return Err(GkTrySendError::Closed(value));
         }
         let node = self.local;
-        // BRANCH: a local node is the common case; otherwise refill from the inbox or allocate
+        // BRANCH: a node that came home is the common case; then one never used; else the inbox, or grow
         let node = if !node.is_null() {
             // Safety: local nodes are valid and owned by this sender.
             self.local = unsafe { (*node).next.load(Ordering::Relaxed) };
+            node
+        } else if let Some(node) = self.take_fresh() {
             node
         } else {
             match self.take_node_slow() {
@@ -1311,7 +1309,25 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
         self.allocated
     }
 
-    /// `local` is empty: take the whole inbox, else allocate (unbounded only).
+    /// A node this sender never used, if one is left. Its link is written here; its payload stays uninitialised.
+    #[inline(always)]
+    fn take_fresh(&mut self) -> Option<*mut GkJobNode<T, M>> {
+        // BRANCH: the slab and the last chunk are used up
+        if self.fresh_left == 0 {
+            return None;
+        }
+        let node = self.fresh;
+        // Safety: `fresh_left` nodes from `fresh` on lie in one block of this thread channel and were never handed
+        // out, so the node is ours and `add(1)` stays in the block or one past its end.
+        unsafe {
+            (&raw mut (*node).next).write(Link::new(ptr::null_mut()));
+            self.fresh = node.add(1);
+        }
+        self.fresh_left -= 1;
+        Some(node)
+    }
+
+    /// `local` and the fresh nodes are used up: take the whole inbox, else grow (unbounded only).
     #[inline(never)]
     fn take_node_slow(&mut self) -> Option<*mut GkJobNode<T, M>> {
         self.refill_local();
@@ -1327,16 +1343,14 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
             return None;
         }
         // BRANCH: the memory is exhausted; like a full bounded channel, wait for a node to come home
-        let node = self.grow()?;
-        // Safety: the chunk's nodes are ours.
-        self.local = unsafe { (*node).next.load(Ordering::Relaxed) };
-        Some(node)
+        self.grow()?;
+        self.take_fresh()
     }
 
-    /// Adds a chunk of `grow_nodes` nodes (one allocation) to the empty `local` list and returns its first node, or
-    /// `None` if the memory is exhausted.
+    /// Adds a chunk of `grow_nodes` nodes (one allocation), which become the fresh nodes, or returns `None` if the
+    /// memory is exhausted. Called only when `local`, the fresh nodes and the inbox are empty, so no fresh node is lost.
     #[cold]
-    fn grow(&mut self) -> Option<*mut GkJobNode<T, M>> {
+    fn grow(&mut self) -> Option<()> {
         let len = self.grow_nodes;
         let (layout, _) = chunk_layout::<T, M>(len)?;
         let chunk = self.shared.memory.allocate(layout)?.as_ptr().cast::<GkChunk>();
@@ -1346,8 +1360,10 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
         unsafe { chunk.write(GkChunk { next: chunks.load(Ordering::Relaxed), len, home: 0 }) };
         chunks.store(chunk, Ordering::Relaxed);
         self.allocated += len;
-        // Safety: as above.
-        Some(unsafe { link_nodes(chunk_nodes::<T, M>(chunk), len, ptr::null_mut()) })
+        // The nodes stay unwritten until `take_fresh` hands them out.
+        self.fresh = chunk_nodes::<T, M>(chunk);
+        self.fresh_left = len;
+        Some(())
     }
 
     /// Frees the chunks this sender grew into whose nodes are all at home (not sent, or sent and received), and
@@ -1379,6 +1395,14 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
                 (*chunk).home = 0;
                 chunk = (*chunk).next;
             }
+            // The nodes never used are at home too. They are in one block: a chunk, or the slab (which is never freed).
+            // `fresh` is looked up only while `fresh_left > 0`: one past the end of a block may be the first address of
+            // another.
+            let fresh_chunk = if self.fresh_left == 0 { ptr::null_mut() } else { Self::chunk_of(first, ptr::null_mut(), self.fresh) };
+            // BRANCH: the fresh nodes are in a chunk
+            if !fresh_chunk.is_null() {
+                (*fresh_chunk).home += self.fresh_left;
+            }
             let mut hint = ptr::null_mut();
             let mut node = self.local;
             while !node.is_null() {
@@ -1403,6 +1427,8 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
                 node = next;
             }
             self.local = kept;
+            // The loop below frees the chunk of the fresh nodes if all its nodes are at home.
+            let fresh_freed = !fresh_chunk.is_null() && (*fresh_chunk).home == (*fresh_chunk).len;
             // Unlink and free the chunks that are entirely at home.
             let (mut freed, mut link, mut chunk) = (0, chunks.as_ptr(), first);
             while !chunk.is_null() {
@@ -1416,6 +1442,10 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
                     link = &raw mut (*chunk).next;
                 }
                 chunk = next;
+            }
+            // BRANCH: the chunk of the fresh nodes was freed, so `fresh` points into freed memory
+            if fresh_freed {
+                self.fresh_left = 0;
             }
             self.allocated -= freed;
             freed
@@ -1466,9 +1496,9 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
 impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkSender<T, W, M> {
     fn drop(&mut self) {
         let channel = self.channel;
-        // Count the nodes that are home (they are freed with the channel, slab and chunks alike).
+        // Count the nodes that are home (they are freed with the channel, slab and chunks alike); the fresh ones are.
         // Safety: the local chain is ours.
-        let mut home = unsafe { count_chain(self.local) };
+        let mut home = unsafe { count_chain(self.local) } + self.fresh_left;
         // Closing the inbox: from now on a returning batch sees `orphan()` and releases counts instead.
         // Safety: the channel is valid; this sender is its owner, so the swapped chain is ours.
         home += unsafe { count_chain((*channel).inbox.swap(orphan(), Ordering::AcqRel)) };
@@ -1821,7 +1851,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
             let channel = self.cursor;
             // Safety: registered channels are valid until their registration is released below.
             let (next, taken, retired) = unsafe {
-                let next = (*channel).registry_next.load(Ordering::Relaxed);
+                let next = (*channel).outbox.deref().registry_next.load(Ordering::Relaxed);
                 let outbox = &(*channel).outbox;
                 let mut taken = take_outbox(&outbox.head);
                 // Only an empty outbox needs the owner check (same cache line as the head). If the owner is gone, its
@@ -1839,7 +1869,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
                     self.channels = next;
                 } else {
                     // Safety: `cursor_prev` is registered and owned by this list.
-                    unsafe { (*self.cursor_prev).registry_next.store(next, Ordering::Relaxed) };
+                    unsafe { (*self.cursor_prev).outbox.deref().registry_next.store(next, Ordering::Relaxed) };
                 }
                 // Safety: released once; the jobs just taken keep the channel alive through `pending`.
                 unsafe { release(channel, 1) };
@@ -1886,7 +1916,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
                 return true;
             }
             // Safety: as above.
-            channel = unsafe { (*channel).registry_next.load(Ordering::Relaxed) };
+            channel = unsafe { (*channel).outbox.deref().registry_next.load(Ordering::Relaxed) };
         }
         false
     }
@@ -1911,14 +1941,14 @@ impl<T, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
         // Safety: the taken chain is non-empty, valid and owned by this receiver now.
         unsafe {
             loop {
-                let next = (*last).registry_next.load(Ordering::Relaxed);
+                let next = (*last).outbox.deref().registry_next.load(Ordering::Relaxed);
                 // BRANCH: walk to the end of the fresh chain
                 if next.is_null() {
                     break;
                 }
                 last = next;
             }
-            (*last).registry_next.store(self.channels, Ordering::Relaxed);
+            (*last).outbox.deref().registry_next.store(self.channels, Ordering::Relaxed);
         }
         self.channels = fresh;
     }
@@ -1943,7 +1973,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkReceiver<T, W, M> {
         let mut channel = std::mem::replace(&mut self.channels, ptr::null_mut());
         while !channel.is_null() {
             // Safety: each registered channel is retired exactly once, by the receiver; read the link before releasing it.
-            let next = unsafe { (*channel).registry_next.load(Ordering::Relaxed) };
+            let next = unsafe { (*channel).outbox.deref().registry_next.load(Ordering::Relaxed) };
             panics.run(|| unsafe { retire(channel) });
             channel = next;
         }

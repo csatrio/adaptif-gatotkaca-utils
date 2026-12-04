@@ -24,7 +24,7 @@ loom:
 # Miri (nightly) on the Treiber, MPMC and channel suites: UB, data races, leaks. Shrink workloads under cfg(miri), not here.
 miri:
     CARGO_TARGET_DIR=target/miri cargo +nightly miri test --lib --test treiber_parking --test treiber_publish --test treiber_iterator --test treiber_mpmc
-    CARGO_TARGET_DIR=target/miri cargo +nightly miri test --test treiber_channel_progress --test treiber_channel --test treiber_channel_hooks --test treiber_channel_leak --test treiber_channel_layout
+    CARGO_TARGET_DIR=target/miri cargo +nightly miri test --test treiber_channel_progress --test treiber_channel --test treiber_channel_hooks --test treiber_channel_leak --test treiber_channel_layout --test treiber_channel_nodes
     # A zero-sized waker in a release build, where no debug assertion stops a request for zero bytes before the allocator.
     CARGO_TARGET_DIR=target/miri cargo +nightly miri test --release --test treiber_channel_layout
     # Forced interleavings whose faults show only where a freed address is handed out again, so Miri is told to do that,
