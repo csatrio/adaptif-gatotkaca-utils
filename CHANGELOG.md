@@ -7,11 +7,6 @@
 - A channel or job queue with more than `isize::MAX` handles aborts the process, as `Arc` does. Before, the
   count could wrap on a 32-bit target (`mem::forget(channel.clone())` in a loop) and free the shared state under
   the other handles.
-- A `GkSender` no longer writes every node of its slab when it is created: a slab node is first touched when it
-  is first used. An idle sender with the default slab costs about 5 KiB of resident memory, not 65 KiB, and
-  creating a sender, sending one value and dropping it takes 0.8 to 1.5 µs whatever `slab_nodes` is (before:
-  1.2 µs with 64 nodes, 7 µs with 4096, 90 µs with 65 536). A chunk an unbounded sender grows into is still written
-  whole when it grows, and sends from nodes that came home are unchanged.
 - The receiver reads one cache line per sender when it looks for jobs, not two: the link of its list of senders
   now sits beside the outbox head.
 

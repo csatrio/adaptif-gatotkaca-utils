@@ -6,12 +6,11 @@
 //! - `inbox`: empty nodes coming home from the receiver.
 //! - `outbox`: filled nodes submitted to the receiver. The owner pushes, the receiver takes the whole chain.
 //!
-//! A sender takes a node from `local`, else one it never used, else takes the whole `inbox` into `local`, else grows.
-//! Each thread channel starts with one slab of [`GkTreiberChannelConfig::slab_nodes`] nodes, so a warm sender never
-//! allocates. A node is first written when it is first used, so a sender that sends little touches little of its slab.
-//! An unbounded sender that runs out grows by a whole chunk of [`GkTreiberChannelConfig::grow_nodes`] nodes in one
-//! allocation, never one node at a time. Like a `Vec`, it keeps what it grew into (no allocate / free churn under
-//! bursts) until it is dropped, or until [`GkSender::shrink`] frees the chunks whose nodes are all at home.
+//! A sender takes a node from `local`, else takes the whole `inbox` into `local`, else grows. Each thread channel
+//! starts with one slab of [`GkTreiberChannelConfig::slab_nodes`] nodes, so a warm sender never allocates. An unbounded
+//! sender that runs out grows by a whole chunk of [`GkTreiberChannelConfig::grow_nodes`] nodes in one allocation, never
+//! one node at a time. Like a `Vec`, it keeps what it grew into (no allocate / free churn under bursts) until it is
+//! dropped, or until [`GkSender::shrink`] frees the chunks whose nodes are all at home.
 //!
 //! # Ownership of the payload
 //!
@@ -451,6 +450,23 @@ struct GkJobNode<T, M: GkChannelMemory> {
     next: Link<GkJobNode<T, M>>,
     /// Initialised from the send until the receiver moves it out; uninitialised everywhere else.
     payload: MaybeUninit<T>,
+}
+
+/// Writes `len` empty nodes at `base`, chained `base[0] -> base[1] -> ... -> null`. Returns `base` (null when `len`
+/// is 0).
+///
+/// # Safety
+/// `base` must be valid for writes of `len` nodes that nothing else references.
+unsafe fn write_nodes<T, M: GkChannelMemory>(base: *mut GkJobNode<T, M>, len: usize) -> *mut GkJobNode<T, M> {
+    // BRANCH: one iteration per node
+    for i in 0..len {
+        // Safety: `i` is inside the block; `i + 1` is at most one past the end.
+        unsafe {
+            let next = if i + 1 < len { base.add(i + 1) } else { ptr::null_mut() };
+            base.add(i).write(GkJobNode { next: Link::new(next), payload: MaybeUninit::uninit() });
+        }
+    }
+    if len == 0 { ptr::null_mut() } else { base }
 }
 
 /// Header of a block of `len` nodes an unbounded sender grew into; the nodes follow it in the same allocation.
@@ -1094,6 +1110,9 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
             unsafe { free_channel(channel) };
             return Err(GkTreiberChannelError::OUT_OF_MEMORY);
         };
+        // The channel exists first, so the slab is built and chained into the local list in one pass.
+        // Safety: the slab is fresh and holds `nodes` nodes.
+        let local = unsafe { write_nodes((*channel).slab, nodes) };
         // Counted first, so a receiver that knows the channel does not see a disconnect.
         self.shared.senders.fetch_add(1, Ordering::Relaxed);
         // Safety: the channel is initialised and ours; it stays valid until its counts are released.
@@ -1109,11 +1128,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkTreiberChannel<T, W, M> {
         }
         Ok(GkSender {
             channel,
-            local: ptr::null_mut(),
-            // Safety: the channel was just allocated and is ours. With `nodes == 0` the slab pointer is dangling and is
-            // never read (`fresh_left == 0`).
-            fresh: unsafe { (*channel).slab },
-            fresh_left: nodes,
+            local,
             // Safety: `alloc_value` never returns null.
             cell: unsafe { NonNull::new_unchecked(cell) },
             allocated: nodes,
@@ -1193,10 +1208,6 @@ pub struct GkSender<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeapMe
     channel: *const GkThreadChannel<T, M>,
     /// Empty nodes ready to fill; only this sender touches them.
     local: *mut GkJobNode<T, M>,
-    /// Nodes of the slab this sender never used: `fresh_left` of them, from `fresh` on. Their memory is untouched
-    /// until they are handed out, one at a time, before the inbox is looked at. A chunk is written whole when it grows.
-    fresh: *mut GkJobNode<T, M>,
-    fresh_left: usize,
     /// This sender's own task cell, swapped for the receiver's when it wakes a task (see [`wake_slot`]).
     cell: NonNull<GkTaskCell>,
     /// Nodes this thread channel owns (slab + chunks), at home or away.
@@ -1257,12 +1268,10 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
             return Err(GkTrySendError::Closed(value));
         }
         let node = self.local;
-        // BRANCH: a node that came home is the common case; then one never used; else the inbox, or grow
+        // BRANCH: a local node is the common case; otherwise refill from the inbox or allocate
         let node = if !node.is_null() {
             // Safety: local nodes are valid and owned by this sender.
             self.local = unsafe { (*node).next.load(Ordering::Relaxed) };
-            node
-        } else if let Some(node) = self.take_fresh() {
             node
         } else {
             match self.take_node_slow() {
@@ -1309,25 +1318,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
         self.allocated
     }
 
-    /// A node this sender never used, if one is left. Its link is written here; its payload stays uninitialised.
-    #[inline(always)]
-    fn take_fresh(&mut self) -> Option<*mut GkJobNode<T, M>> {
-        // BRANCH: the slab is used up
-        if self.fresh_left == 0 {
-            return None;
-        }
-        let node = self.fresh;
-        // Safety: `fresh_left` nodes from `fresh` on lie in the slab of this thread channel and were never handed
-        // out, so the node is ours and `add(1)` stays in the slab or one past its end.
-        unsafe {
-            (&raw mut (*node).next).write(Link::new(ptr::null_mut()));
-            self.fresh = node.add(1);
-        }
-        self.fresh_left -= 1;
-        Some(node)
-    }
-
-    /// `local` and the fresh nodes are used up: take the whole inbox, else grow (unbounded only).
+    /// `local` is empty: take the whole inbox, else allocate (unbounded only).
     #[inline(never)]
     fn take_node_slow(&mut self) -> Option<*mut GkJobNode<T, M>> {
         self.refill_local();
@@ -1350,8 +1341,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
     }
 
     /// Adds a chunk of `grow_nodes` nodes (one allocation) to the empty `local` list and returns its first node, or
-    /// `None` if the memory is exhausted. Unlike the slab, the chunk is written whole here: a sender that grows is busy,
-    /// and writing its nodes one at a time on first use measured slower (`oneshot-run/bench/02-channel-nodes.md`).
+    /// `None` if the memory is exhausted.
     #[cold]
     fn grow(&mut self) -> Option<*mut GkJobNode<T, M>> {
         let len = self.grow_nodes;
@@ -1363,17 +1353,8 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
         unsafe { chunk.write(GkChunk { next: chunks.load(Ordering::Relaxed), len, home: 0 }) };
         chunks.store(chunk, Ordering::Relaxed);
         self.allocated += len;
-        let first = chunk_nodes::<T, M>(chunk);
-        // BRANCH: one iteration per node of the chunk (`len >= 1`: the config refuses `grow_nodes == 0` unbounded)
-        for i in 0..len {
-            // Safety: fresh memory for `len` nodes after the header, which nothing else references; `i + 1` is at most
-            // one past the end.
-            unsafe {
-                let next = if i + 1 < len { first.add(i + 1) } else { ptr::null_mut() };
-                first.add(i).write(GkJobNode { next: Link::new(next), payload: MaybeUninit::uninit() });
-            }
-        }
-        Some(first)
+        // Safety: as above.
+        Some(unsafe { write_nodes(chunk_nodes::<T, M>(chunk), len) })
     }
 
     /// Frees the chunks this sender grew into whose nodes are all at home (not sent, or sent and received), and
@@ -1405,7 +1386,6 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
                 (*chunk).home = 0;
                 chunk = (*chunk).next;
             }
-            // The nodes never used are in the slab, which is never freed: they take no part here.
             let mut hint = ptr::null_mut();
             let mut node = self.local;
             while !node.is_null() {
@@ -1493,9 +1473,9 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
 impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkSender<T, W, M> {
     fn drop(&mut self) {
         let channel = self.channel;
-        // Count the nodes that are home (they are freed with the channel, slab and chunks alike); the fresh ones are home too.
+        // Count the nodes that are home (they are freed with the channel, slab and chunks alike).
         // Safety: the local chain is ours.
-        let mut home = unsafe { count_chain(self.local) } + self.fresh_left;
+        let mut home = unsafe { count_chain(self.local) };
         // Closing the inbox: from now on a returning batch sees `orphan()` and releases counts instead.
         // Safety: the channel is valid; this sender is its owner, so the swapped chain is ours.
         home += unsafe { count_chain((*channel).inbox.swap(orphan(), Ordering::AcqRel)) };

@@ -1,6 +1,6 @@
-//! A sender's own nodes: a node is first written when it is first used, and fresh nodes are counted with the nodes at
-//! home when the sender is dropped. Small enough for Miri, where a node of a freed chunk used again is a use after free
-//! and a miscount is a leak.
+//! A sender's own nodes: a grown chunk is written whole, `shrink` frees only the chunks whose nodes are all at home, and
+//! the nodes at home are counted when the sender is dropped. Small enough for Miri, where a node of a freed chunk used
+//! again is a use after free and a miscount is a leak.
 
 // ==== Import Definition ====
 
@@ -88,22 +88,11 @@ impl Poisoned {
     fn blocks(&self) -> Vec<Block> {
         self.blocks.lock().unwrap().clone()
     }
-
-    /// The one block of `size` bytes that is out.
-    fn only_block_of(&self, size: usize) -> Block {
-        let found: Vec<Block> = self.blocks().into_iter().filter(|block| block.size == size).collect();
-        assert_eq!(found.len(), 1, "expected one block of {size} bytes");
-        found[0]
-    }
 }
 
-/// The bytes of a block that is still out. Read on the thread that owns the channel, while no other thread uses it.
-fn bytes(block: Block) -> Vec<u8> {
-    bytes_in(block, 0..block.size)
-}
-
-/// The bytes in `range` of a block that is still out, read as [`bytes`] reads them. Every byte in `range` must be
-/// initialised: the payload of a node the channel wrote whole (`MaybeUninit::uninit()`) is not, and is not read.
+/// The bytes in `range` of a block that is still out, read on the thread that owns the channel while no other thread
+/// uses it. Every byte in `range` must be initialised: the payload of a node the channel wrote whole
+/// (`MaybeUninit::uninit()`) is not, and is not read.
 fn bytes_in(block: Block, range: std::ops::Range<usize>) -> Vec<u8> {
     assert!(range.end <= block.size, "range {range:?} past the block of {} bytes", block.size);
     // Safety: the block is out and `range` lies inside it; the caller reads only bytes the fill or the channel
@@ -114,13 +103,6 @@ fn bytes_in(block: Block, range: std::ops::Range<usize>) -> Vec<u8> {
 /// The offsets in `range` whose byte is no longer the poison.
 fn written(bytes: &[u8], range: std::ops::Range<usize>) -> Vec<usize> {
     range.filter(|&i| bytes[i] != POISON).collect()
-}
-
-/// Fails with `what` if a byte in `range` is no longer the poison.
-#[track_caller]
-fn assert_untouched(bytes: &[u8], range: std::ops::Range<usize>, what: &str) {
-    let written = written(bytes, range);
-    assert!(written.is_empty(), "{what}: {} bytes written, the first at offset {}", written.len(), written[0]);
 }
 
 fn config(slab: usize, grow: usize) -> GkTreiberChannelConfig {
@@ -134,36 +116,7 @@ fn region(buffer: &mut [u64]) -> GkRegionMemory {
     unsafe { GkRegionMemory::new(base, buffer.len() * 8) }.unwrap()
 }
 
-// ==== First touch ====
-
-#[test]
-fn a_new_sender_leaves_its_slab_untouched() {
-    within(10, || {
-        let memory = Poisoned::default();
-        let channel = GkTreiberChannel::<u64, GkThreadWaker, _>::with_memory(config(64, 64), memory.clone()).unwrap();
-        let receiver = channel.receiver().unwrap();
-        let sender = channel.sender().unwrap();
-        let slab = bytes(memory.only_block_of(64 * NODE));
-        assert_untouched(&slab, 0..slab.len(), "creating the sender wrote to its slab");
-        drop((sender, receiver, channel));
-    });
-}
-
-#[test]
-fn a_send_touches_only_the_node_it_uses() {
-    within(10, || {
-        let memory = Poisoned::default();
-        let channel = GkTreiberChannel::<u64, GkThreadWaker, _>::with_memory(config(64, 64), memory.clone()).unwrap();
-        let receiver = channel.receiver().unwrap();
-        let mut sender = channel.sender().unwrap();
-        for i in 0..3 {
-            sender.try_send(i).unwrap();
-        }
-        let slab = bytes(memory.only_block_of(64 * NODE));
-        assert_untouched(&slab, 3 * NODE..slab.len(), "three sends wrote past the third node");
-        drop((sender, receiver, channel));
-    });
-}
+// ==== Growing ====
 
 #[test]
 fn a_grown_chunk_is_written_when_it_grows() {
@@ -315,7 +268,7 @@ fn a_bounded_sender_is_full_after_its_slab() {
         for i in 0..4 {
             sender.try_send(i).unwrap();
         }
-        // BRANCH: every node is away and no fresh one is left
+        // BRANCH: every node of the slab is away
         assert!(matches!(sender.try_send(4), Err(GkTrySendError::Full(4))), "the fifth send got a node past the slab");
         assert_eq!(sender.allocated(), 4);
         assert_eq!(receiver.recv().unwrap(), 0);
