@@ -13,6 +13,7 @@ developed by [PT Adaptif Sinergi Dinamis](https://adaptif.co.id/).
 | `treiber_stack` | Lock-free Treiber stack helpers on `AtomicPtr`, FIFO/LIFO iterators, and a bounded `TreiberQueue`. |
 | `treiber_parking` | `GkParkingStack` / bounded `GkParkingQueue`: Treiber stacks that tell producers when the single consumer is asleep, so it is woken once per sleep. |
 | `treiber_channel` | `GkTreiberChannel`: a many-producer, one-consumer channel. `GkTreiberMpmc`: a many-producer, many-consumer job queue for thread pools. `GkTreiberPool`: a pool of nodes for intrusive jobs. `gk_oneshot` / `GkOneshotNode`: a oneshot whose node is the job, so the sender waits on what it sent. |
+| `dispatch` | `gk_dispatch!`: jobs of several kinds in one queue or field, as an enum whose method runs each case directly. The crate uses it instead of trait objects. |
 
 ## Installation
 
@@ -961,10 +962,12 @@ sender.join().unwrap().unwrap();
 A green-thread runtime implements the two traits: `handle` returns what makes the current green thread runnable
 again (its id and a reference to the run queue), and `wait` switches to the scheduler until that happened. A run
 loop on one OS thread works the same way: here waiting means running other jobs until the handle sets a flag, and
-one of those jobs is the one that answers. A `thread::park` here would sleep forever.
+one of those jobs is the one that answers. A `thread::park` here would sleep forever. The jobs are a `gk_dispatch!`
+enum (see [gk_dispatch](#gk_dispatch-jobs-of-several-kinds-without-trait-objects)): stored inline in the queue, run
+with a `match`.
 
 ```rust
-use adaptif_gatotkaca_utils::{GkWaiter, GkWakeHandle, gk_oneshot};
+use adaptif_gatotkaca_utils::{GkOneshotSender, GkWaiter, GkWakeHandle, gk_dispatch, gk_oneshot};
 use std::{
     collections::VecDeque,
     sync::{
@@ -982,9 +985,18 @@ impl GkWakeHandle for Woken {
     }
 }
 
+gk_dispatch! {
+    /// A job of the run loop: other work, or the reply that ends the wait.
+    enum Job {
+        fn run(self);
+        Print { text: &'static str } => println!("{text}"),
+        Reply { tx: GkOneshotSender<String, Woken> } => tx.send("reply".to_string()).unwrap(),
+    }
+}
+
 /// Waiting means running other jobs until the handle was woken.
 struct RunLoop {
-    jobs: VecDeque<Box<dyn FnOnce()>>,
+    jobs: VecDeque<Job>,
     woken: Arc<AtomicBool>,
 }
 
@@ -999,15 +1011,15 @@ impl GkWaiter for RunLoop {
     fn wait(&mut self, _timeout: Option<Duration>) {
         while !self.woken.load(Ordering::Acquire) {
             let Some(job) = self.jobs.pop_front() else { return }; // nothing to run: the oneshot looks again
-            job();
+            job.run();
         }
     }
 }
 
 let (tx, rx) = gk_oneshot::<String, Woken>();
 let mut run_loop = RunLoop { jobs: VecDeque::new(), woken: Arc::default() };
-run_loop.jobs.push_back(Box::new(|| println!("other work")));
-run_loop.jobs.push_back(Box::new(move || tx.send("reply".to_string()).unwrap()));
+run_loop.jobs.push_back(Job::Print { text: "other work" });
+run_loop.jobs.push_back(Job::Reply { tx });
 assert_eq!(rx.recv(&mut run_loop).unwrap(), "reply");
 ```
 
@@ -1063,6 +1075,45 @@ Pool nodes, 64-byte nodes, `GkTreiberPool` against `Box`:
 With 0 to 4 polls the receiver parks before the reply comes and each round trip pays two wake-ups; from 16 it does
 not. The tests are in `tests/treiber_pool.rs`, `tests/treiber_oneshot.rs` and `tests/treiber_oneshot_slot.rs` (they
 also run under Miri), and the loom models in `tests/loom_pool.rs` and `tests/loom_oneshot.rs`.
+
+## gk_dispatch: jobs of several kinds without trait objects
+
+When values of different types must share one queue, field or return type (a run loop's jobs, what a value does
+when it is dropped, one of several allocators), `gk_dispatch!` declares them as the cases of an enum and writes the
+method that runs them: one `match`, a direct call per case, the job stored inline with no allocation and no vtable.
+Each case lists what it captures as named fields; its body sees them, and the method's arguments, as variables.
+
+```rust
+use adaptif_gatotkaca_utils::gk_dispatch;
+use std::{collections::VecDeque, sync::mpsc};
+
+gk_dispatch! {
+    /// What a worker can be asked to do.
+    pub enum Task {
+        fn run(self, total: &mut u64);
+        Add { amount: u64 } => *total += amount,
+        Report { to: mpsc::Sender<u64> } => to.send(*total).unwrap(),
+        Reset => *total = 0,
+    }
+}
+
+let (tx, rx) = mpsc::channel();
+let mut queue = VecDeque::from([Task::Add { amount: 40 }, Task::Add { amount: 2 }]);
+queue.extend([Task::Report { to: tx }, Task::Reset]);
+let mut total = 0;
+while let Some(task) = queue.pop_front() {
+    task.run(&mut total);
+}
+assert_eq!((rx.recv().unwrap(), total), (42, 0));
+```
+
+- The method takes `self` (each case runs once and moves its fields out), `&self` or `&mut self` (called again and
+  again: the fields are borrowed), then any arguments, and may return a value. Its visibility is the enum's.
+- Attributes and doc comments are forwarded to the enum, the method and each variant. The enum may have parameters
+  (`enum Cursor<'a, T> where T: Copy { .. }`), and gets `Send` and `Sync` from its fields.
+- Put a comma after every case, also after a `{ .. }` body. At least one case; name the fields (no tuple variants).
+- Where each call site has one concrete type, a generic parameter or `impl Trait` is simpler: the macro is for
+  several types meeting in one place.
 
 ## Safety
 

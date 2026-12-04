@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.18.1
+
+- Added `gk_dispatch!`, a `macro_rules!` macro of this crate (no separate macro crate): it declares the cases of one
+  operation as an enum, each case a variant whose named fields are what it captures, and writes the method that runs
+  them, with one `match` and a direct call per case. Values of several types share a queue, a field or a return type
+  without a trait object, a box or a vtable, and the enum lives inline. The method takes `self`, `&self` or
+  `&mut self`, arguments, and a result; the enum may have parameters and `where` bounds; attributes and docs are
+  forwarded. A wrong invocation is a `compile_error!` that says what was expected.
+- No `dyn` in the crate: the run-loop examples of README.md and AGENTS.md, the tests and the benchmark use
+  `gk_dispatch!`, and `GkTreiberChannel`'s drop keeps the first panic of a value's `Drop` as a `std::thread::Result`
+  (unchanged behaviour). AGENTS.md states the rule, and `just check` runs a new `just no-dyn` that fails on `dyn` in
+  Rust files and in the Markdown examples.
+
 ## 0.18.0
 
 - Added the oneshot: `gk_oneshot()`, `gk_oneshot_with(payload)` and `GkTreiberPool::oneshot(payload)` make a

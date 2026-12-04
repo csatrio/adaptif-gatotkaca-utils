@@ -26,6 +26,8 @@
 //!   back to, and [`GkPoolBox`], the node it hands out.
 //! - [`treiber_channel::oneshot`]: [`gk_oneshot`] and [`GkOneshotNode`], a oneshot whose node is the job itself: the
 //!   sender of a job waits on the node it sent, on a thread, a green thread or an async task.
+//! - [`dispatch`]: [`gk_dispatch!`], jobs of several kinds in one queue or field as an enum whose method runs each case
+//!   directly: what this crate uses instead of trait objects.
 //!
 //! The crate's dependencies, [`crossbeam_utils`] and [`nohash_hasher`], are
 //! re-exported at the root, so you can use them without depending on them yourself.
@@ -35,6 +37,7 @@
 pub use crossbeam_utils;
 pub use nohash_hasher;
 
+pub mod dispatch;
 pub mod fast_hashmap;
 pub mod refcounted;
 pub mod treiber_channel;

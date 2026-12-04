@@ -10,7 +10,7 @@
 use adaptif_gatotkaca_utils::{
     GkChannelMemory, GkHeapMemory, GkOneshotNode, GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkParkingStack, GkTaskThreadWaiter,
     GkThreadWaiter, GkThreadWakeHandle, GkTreiberChannel, GkTreiberChannelError, GkTreiberMpmc, GkTreiberMpmcConfig, GkTreiberPoolConfig,
-    GkWaiter, GkWakeHandle, gk_oneshot, gk_oneshot_with,
+    GkWaiter, GkWakeHandle, gk_dispatch, gk_oneshot, gk_oneshot_with,
 };
 
 use std::{
@@ -377,7 +377,21 @@ fn a_thread_waits_with_a_task_handle() {
 /// `thread::park` here would hang.
 #[test]
 fn a_waiter_that_runs_other_work_receives_on_one_thread() {
-    type Jobs = Rc<RefCell<VecDeque<Box<dyn FnOnce()>>>>;
+    type Ran = Rc<RefCell<Vec<&'static str>>>;
+    type Jobs = Rc<RefCell<VecDeque<Job>>>;
+
+    gk_dispatch! {
+        /// The run loop's jobs: other work, the sender's job, and one that must never run.
+        enum Job {
+            fn run(self);
+            Record { ran: Ran, name: &'static str } => ran.borrow_mut().push(name),
+            Send { ran: Ran, tx: GkOneshotSender<String, Woken> } => {
+                ran.borrow_mut().push("send");
+                assert_eq!(tx.send("reply".to_string()), Ok(()));
+            },
+            Fail => panic!("a job after the send ran"),
+        }
+    }
 
     struct Woken(Arc<AtomicBool>);
 
@@ -404,7 +418,7 @@ fn a_waiter_that_runs_other_work_receives_on_one_thread() {
         fn wait(&mut self, _timeout: Option<Duration>) {
             while !self.woken.load(Ordering::SeqCst) {
                 let job = self.jobs.borrow_mut().pop_front().expect("no job left to run, and nothing woke the loop");
-                job();
+                job.run();
             }
         }
     }
@@ -412,17 +426,12 @@ fn a_waiter_that_runs_other_work_receives_on_one_thread() {
     within(10, || {
         let (tx, rx) = gk_oneshot::<String, Woken>();
         let jobs: Jobs = Rc::default();
-        let ran = Rc::new(RefCell::new(Vec::new()));
+        let ran: Ran = Rc::default();
         for name in ["a", "b"] {
-            let ran = ran.clone();
-            jobs.borrow_mut().push_back(Box::new(move || ran.borrow_mut().push(name)));
+            jobs.borrow_mut().push_back(Job::Record { ran: ran.clone(), name });
         }
-        let sends = ran.clone();
-        jobs.borrow_mut().push_back(Box::new(move || {
-            sends.borrow_mut().push("send");
-            assert_eq!(tx.send("reply".to_string()), Ok(()));
-        }));
-        jobs.borrow_mut().push_back(Box::new(|| panic!("a job after the send ran")));
+        jobs.borrow_mut().push_back(Job::Send { ran: ran.clone(), tx });
+        jobs.borrow_mut().push_back(Job::Fail);
         let mut waiter = RunLoop { jobs: jobs.clone(), woken: Arc::new(AtomicBool::new(false)) };
         assert_eq!(rx.recv(&mut waiter).unwrap(), "reply");
         assert_eq!(*ran.borrow(), ["a", "b", "send"]);

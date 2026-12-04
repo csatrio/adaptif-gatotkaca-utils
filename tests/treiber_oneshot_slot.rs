@@ -7,7 +7,7 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_utils::{
-    GkOneshotSlot, GkTaskThreadWaiter, GkThreadWaiter, GkThreadWakeHandle, GkTreiberChannelError, GkWaiter, GkWakeHandle,
+    GkOneshotSlot, GkTaskThreadWaiter, GkThreadWaiter, GkThreadWakeHandle, GkTreiberChannelError, GkWaiter, GkWakeHandle, gk_dispatch,
 };
 
 use std::{
@@ -778,7 +778,22 @@ fn a_panicking_wait_leaves_a_handle_to_abandon() {
 /// flag. One of those closures completes the slot. A `thread::park` here would hang.
 #[test]
 fn a_waiter_that_runs_other_work_while_it_waits() {
-    type Jobs = Rc<RefCell<VecDeque<Box<dyn FnOnce()>>>>;
+    type Ran = Rc<RefCell<Vec<&'static str>>>;
+    type Jobs = Rc<RefCell<VecDeque<Job>>>;
+
+    gk_dispatch! {
+        /// The run loop's jobs: other work, the completing side, and one that must never run.
+        enum Job {
+            fn run(self);
+            Record { ran: Ran, name: &'static str } => ran.borrow_mut().push(name),
+            Complete { ran: Ran, slot: Slot<String, Flag> } => {
+                ran.borrow_mut().push("complete");
+                // Safety: the one completion; delivered, the memory stays the waiting side's.
+                assert!(unsafe { GkOneshotSlot::complete(slot.get(), "reply".to_string()) }.is_ok());
+            },
+            Fail => panic!("a job after the completion ran"),
+        }
+    }
 
     struct Flag(Arc<AtomicBool>);
 
@@ -805,7 +820,7 @@ fn a_waiter_that_runs_other_work_while_it_waits() {
         fn wait(&mut self, _timeout: Option<Duration>) {
             while !self.woken.load(Ordering::SeqCst) {
                 let job = self.jobs.borrow_mut().pop_front().expect("no job left to run, and nothing woke the loop");
-                job();
+                job.run();
             }
         }
     }
@@ -813,18 +828,12 @@ fn a_waiter_that_runs_other_work_while_it_waits() {
     within(10, || {
         let slot = Slot::<String, Flag>::new();
         let jobs: Jobs = Rc::default();
-        let ran = Rc::new(RefCell::new(Vec::new()));
+        let ran: Ran = Rc::default();
         for name in ["a", "b"] {
-            let ran = ran.clone();
-            jobs.borrow_mut().push_back(Box::new(move || ran.borrow_mut().push(name)));
+            jobs.borrow_mut().push_back(Job::Record { ran: ran.clone(), name });
         }
-        let completes = ran.clone();
-        jobs.borrow_mut().push_back(Box::new(move || {
-            completes.borrow_mut().push("complete");
-            // Safety: the one completion; delivered, the memory stays the waiting side's.
-            assert!(unsafe { GkOneshotSlot::complete(slot.get(), "reply".to_string()) }.is_ok());
-        }));
-        jobs.borrow_mut().push_back(Box::new(|| panic!("a job after the completion ran")));
+        jobs.borrow_mut().push_back(Job::Complete { ran: ran.clone(), slot });
+        jobs.borrow_mut().push_back(Job::Fail);
         let mut waiter = RunLoop { jobs: jobs.clone(), woken: Arc::new(AtomicBool::new(false)) };
         // Safety: the one waiting side.
         assert_eq!(unsafe { GkOneshotSlot::wait(slot.get(), &mut waiter, None) }.unwrap(), "reply");

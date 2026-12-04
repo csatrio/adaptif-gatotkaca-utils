@@ -8,6 +8,12 @@ Most types here move **raw pointers** between threads. The compiler cannot check
 contracts in [Safety rules](#safety-rules) exactly, and test your integration under Miri (and loom for custom
 protocols) as shown in [Testing your integration](#testing-your-integration).
 
+**No trait objects.** Code in this crate, and the examples here, never use `dyn` (`Box<dyn ..>`, `&dyn ..`,
+`Arc<dyn ..>`): where values of several types share a queue, field or return type, declare them with the crate's
+`gk_dispatch!` macro (see [Mixed jobs](#mixed-jobs-without-trait-objects-gk_dispatch)); where one call site has one
+type, take a generic or `impl Trait`. Follow the same rule when you put this crate's types to work, above all on the
+paths that run per job.
+
 ## Pick the right type
 
 | You need | Use | Producer cost | Notes |
@@ -23,6 +29,7 @@ protocols) as shown in [Testing your integration](#testing-your-integration).
 | Jobs without an allocation per job | `GkTreiberPool<N>` + `GkPoolBox<N>` | `alloc`: no atomic operation when warm; giving back: 1 CAS from any thread, none on the owner's | `drop_node` is `drop(GkPoolBox::from_raw(..))`; `shrink` after a burst |
 | To wait for the result of a job you sent | `GkOneshotNode` (`gk_oneshot_with`, `GkTreiberPool::oneshot`) | the transport's push, plus 1 CAS to complete | the node is the job (`into_raw`) or the value (`GkOneshotSender`); blocking, timeout, `try_recv` or `.await` |
 | To wait from a green thread or your own runtime | implement `GkWaiter` + `GkWakeHandle` | - | the waiting context keeps the waiter and gives away an owned handle |
+| Jobs (or values) of several types in one queue or field | `gk_dispatch!` | none: a `match` and a direct call | the enum lives inline; replaces `Box<dyn FnOnce()>` and every other trait object |
 
 Rules of thumb:
 - Need to own and move plain values? Use `GkTreiberChannel`. Already have a struct you want queued without allocating?
@@ -423,7 +430,7 @@ and gives away a handle per wait. The waiter below runs other jobs on its own th
 answers; `std::thread::park` there would never return.
 
 ```rust
-use adaptif_gatotkaca_utils::{GkWaiter, GkWakeHandle, gk_oneshot};
+use adaptif_gatotkaca_utils::{GkOneshotSender, GkWaiter, GkWakeHandle, gk_dispatch, gk_oneshot};
 use std::{
     collections::VecDeque,
     sync::{
@@ -442,8 +449,17 @@ impl GkWakeHandle for Woken {
     }
 }
 
+// The jobs of the loop: one variant per kind, stored inline, run by a `match` (no trait object).
+gk_dispatch! {
+    enum Job {
+        fn run(self);
+        Other => {},
+        Reply { tx: GkOneshotSender<u64, Woken> } => tx.send(7).unwrap(),
+    }
+}
+
 struct RunLoop {
-    jobs: VecDeque<Box<dyn FnOnce()>>,
+    jobs: VecDeque<Job>,
     woken: Arc<AtomicBool>,
 }
 
@@ -461,17 +477,72 @@ impl GkWaiter for RunLoop {
     fn wait(&mut self, _timeout: Option<Duration>) {
         while !self.woken.load(Ordering::Acquire) {
             let Some(job) = self.jobs.pop_front() else { return }; // nothing to run: the oneshot looks again
-            job();
+            job.run();
         }
     }
 }
 
 let (tx, rx) = gk_oneshot::<u64, Woken>();
 let mut run_loop = RunLoop { jobs: VecDeque::new(), woken: Arc::default() };
-run_loop.jobs.push_back(Box::new(|| {})); // other work
-run_loop.jobs.push_back(Box::new(move || tx.send(7).unwrap()));
+run_loop.jobs.push_back(Job::Other); // other work
+run_loop.jobs.push_back(Job::Reply { tx });
 assert_eq!(rx.recv(&mut run_loop), Ok(7));
 ```
+
+### Mixed jobs without trait objects: `gk_dispatch!`
+
+`gk_dispatch!` turns cases into an enum (each case a variant whose named fields are what it captures) and writes one
+method that matches on the variant and runs that case's body. Use it wherever a `Box<dyn Fn..>`, `&dyn Trait` or
+`Arc<dyn Trait>` would hold values of several types: a run loop's queue, a value's drop action, a factory that
+returns one of several allocators.
+
+```rust
+use adaptif_gatotkaca_utils::{GkPoolBox, GkTreiberPool, GkTreiberPtr, GkTreiberStackIterator, TreiberNode, gk_dispatch};
+use std::{ptr::NonNull, sync::atomic::AtomicPtr};
+# struct Job { next: AtomicPtr<Job>, id: u64 }
+# impl TreiberNode for Job {
+#     type Value = u64;
+#     fn next(&self) -> &AtomicPtr<Self> { &self.next }
+#     fn value(&self) -> &u64 { &self.id }
+#     unsafe fn drop_node(ptr: *mut Self) {
+#         if let Some(job) = NonNull::new(ptr) { drop(unsafe { GkPoolBox::from_raw(job) }) }
+#     }
+# }
+
+gk_dispatch! {
+    /// Where a producer takes its nodes from. `&mut self`: called once per job.
+    enum Source {
+        fn node(&mut self, id: u64) -> GkPoolBox<Job>;
+        /// The producer's own pool: no allocation once warm.
+        Pool { pool: GkTreiberPool<Job> } => match pool.alloc(Job { next: AtomicPtr::default(), id }) {
+            Ok(job) => job,
+            // All nodes out: one from the heap, which goes everywhere a pooled one goes.
+            Err(job) => GkPoolBox::new(job),
+        },
+        /// The heap, for a producer that sends rarely.
+        Heap => GkPoolBox::new(Job { next: AtomicPtr::default(), id }),
+    }
+}
+
+let stack: AtomicPtr<Job> = GkTreiberPtr::new();
+let mut sources = [Source::Pool { pool: GkTreiberPool::new() }, Source::Heap];
+for id in 0..4 {
+    let job = sources[id as usize % 2].node(id);
+    stack.push_to_stack(GkPoolBox::into_raw(job).as_ptr());
+}
+// Safety: every node was pushed as `GkPoolBox::into_raw`, and the reap hands each out once.
+let back = |j: *mut Job| unsafe { GkPoolBox::from_raw(NonNull::new(j).unwrap()) };
+let ids: Vec<u64> = stack.reap_all().iterator().map(|j| back(j).id).collect();
+assert_eq!(ids, [0, 1, 2, 3]);
+```
+
+- Receiver `self` (a job that runs once; fields are moved out), `&self` or `&mut self` (fields borrowed); then any
+  `name: Type` arguments, and an optional `-> Ret`. The method has the enum's visibility.
+- Attributes and doc comments are forwarded to the enum, the method and each variant. Parameters go in `<..>`, their
+  bounds in `where` (one trait path per predicate: `where T: Copy, T: Send`).
+- A comma after every case, also after a `{ .. }` body. At least one case; named fields only (no tuple variants).
+- A `?` or `return` in a body returns from the method. The enum is `Send`/`Sync` exactly when its fields are.
+- One type per call site needs no macro: take a generic or `impl Trait` instead.
 
 ### A oneshot slot in a node of your own: `GkOneshotSlot`
 
@@ -646,5 +717,12 @@ Who frees the memory, after each answer:
   (`GkOneshotSlot`, the pool's give-back): a reference argument must stay valid until the function returns.
 - `just loom` and `just miri` list their test files by name: a new test file is added to the recipe.
 - Every public item has a doc comment; every `unsafe fn` has `# Safety`; every `unsafe` block says why it holds.
+- **No `dyn`, anywhere**: not in `src/`, tests, benches, nor the Rust examples of README.md and AGENTS.md. Several
+  types in one place: `gk_dispatch!` (`src/dispatch.rs`; a `macro_rules!` macro of this crate, so it ships with it and
+  needs no macro crate of its own). One type per call site: a generic or `impl Trait`. The one exception is a value
+  whose type std's own signature imposes, the payload of `catch_unwind`: name it through `std::thread::Result`
+  (`GkFirstPanic` does), never by spelling the trait object. `just check` fails on the word `dyn` in Rust files and in
+  the fenced code of the two Markdown files; prose may name it. Extend `gk_dispatch!` (with a test in
+  `tests/dispatch.rs`) rather than write a trait object when it lacks a shape you need.
 - Record changes in `CHANGELOG.md` under the next version; bump `version` in `Cargo.toml` and the README's install
   line together.

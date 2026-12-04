@@ -125,7 +125,6 @@ use wake_slot::{GkTaskCell, GkWakeSlot};
 
 use std::{
     alloc::Layout,
-    any::Any,
     fmt,
     future::Future,
     marker::PhantomData,
@@ -418,8 +417,16 @@ const fn handle_limit_passed(before: usize) -> bool {
 
 /// Runs steps of a `Drop` that call user code and keeps the first panic for the end, so a panic skips none of the
 /// steps after it. What the panicking step itself had left to do is skipped.
-#[derive(Default)]
-struct GkFirstPanic(Option<Box<dyn Any + Send>>);
+///
+/// `Err` holds the first panic's payload. It is typed through `std::thread::Result`, std's own name for what
+/// `catch_unwind` returns: the one type-erased value this crate keeps, because std's signatures impose it.
+struct GkFirstPanic(std::thread::Result<()>);
+
+impl Default for GkFirstPanic {
+    fn default() -> Self {
+        Self(Ok(()))
+    }
+}
 
 impl GkFirstPanic {
     fn run(&mut self, step: impl FnOnce()) {
@@ -427,8 +434,8 @@ impl GkFirstPanic {
         // BRANCH: the step panicked
         if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(step)) {
             // BRANCH: keep the first and drop a later one; if its payload's drop panics as well, that payload is leaked
-            if self.0.is_none() {
-                self.0 = Some(panic);
+            if self.0.is_ok() {
+                self.0 = Err(panic);
             } else if let Err(again) = panic::catch_unwind(AssertUnwindSafe(|| drop(panic))) {
                 std::mem::forget(again);
             }
@@ -437,7 +444,7 @@ impl GkFirstPanic {
 
     /// Goes on with the first panic, if there was one.
     fn resume(self) {
-        if let Some(panic) = self.0 {
+        if let Err(panic) = self.0 {
             panic::resume_unwind(panic);
         }
     }

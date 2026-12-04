@@ -28,7 +28,7 @@
 use adaptif_gatotkaca_utils::treiber_channel::{GkTreiberChannel, GkTreiberChannelConfig};
 use adaptif_gatotkaca_utils::{
     GkOneshotNode, GkOneshotPool, GkOneshotSender, GkPoolBox, GkThreadWaiter, GkThreadWakeHandle, GkTreiberMpmc, GkTreiberPool,
-    GkTreiberPoolConfig, TreiberNode, gk_oneshot_with,
+    GkTreiberPoolConfig, TreiberNode, gk_dispatch, gk_oneshot_with,
 };
 
 use std::{
@@ -420,7 +420,7 @@ fn bounded_pool() -> GkTreiberPool<Node<Pooled>> {
 }
 
 /// A node of `pool`, spinning while every node is out.
-fn alloc_spinning(pool: &mut GkTreiberPool<Node<Pooled>>, value: u64) -> GkPoolBox<Node<Pooled>> {
+fn alloc_spinning<H>(pool: &mut GkTreiberPool<Node<H>>, value: u64) -> GkPoolBox<Node<H>> {
     let mut node = Node::new(value);
     loop {
         match pool.alloc(node) {
@@ -516,11 +516,18 @@ fn other_thread_frees(pooled: bool) -> f64 {
     })
 }
 
+gk_dispatch! {
+    /// How a producer of `jobs` allocates its nodes. The case goes with `H` (`FromPool` with `Pooled`, `FromHeap` with
+    /// `Boxed`), because the workers free every node with the one function given for `H`.
+    enum Alloc<H> {
+        fn alloc(&mut self, value: u64) -> NonNull<Node<H>>;
+        FromPool { pool: GkTreiberPool<Node<H>> } => GkPoolBox::into_raw(alloc_spinning(pool, value)),
+        FromHeap => NonNull::from(Box::leak(Box::new(Node::new(value)))),
+    }
+}
+
 /// Jobs per second: `JOB_PRODUCERS` producers allocate and push, `JOB_WORKERS` spinning workers drop.
-fn jobs<H: Send + 'static>(
-    mut make: impl FnMut() -> Box<dyn FnMut(u64) -> NonNull<Node<H>> + Send> + Send + 'static,
-    free: fn(NonNull<Node<H>>),
-) -> f64
+fn jobs<H: Send + 'static>(mut make: impl FnMut() -> Alloc<H> + Send + 'static, free: fn(NonNull<Node<H>>)) -> f64
 where
     Node<H>: TreiberNode,
 {
@@ -530,12 +537,12 @@ where
         let barrier = Arc::new(Barrier::new(JOB_PRODUCERS + JOB_WORKERS + 1));
         let producers: Vec<_> = (0..JOB_PRODUCERS)
             .map(|_| {
-                let (mut lane, mut alloc, barrier) = (queue.lane().unwrap(), make(), barrier.clone());
+                let (mut lane, mut allocator, barrier) = (queue.lane().unwrap(), make(), barrier.clone());
                 thread::spawn(move || {
                     barrier.wait();
                     for i in 0..JOBS_PER_PRODUCER {
                         // Safety: a fresh node in no other queue.
-                        unsafe { lane.push(alloc(i)) };
+                        unsafe { lane.push(allocator.alloc(i)) };
                     }
                 })
             })
@@ -581,10 +588,7 @@ where
 /// `jobs` with each producer's nodes from its own bounded pool.
 fn pooled_jobs() -> f64 {
     jobs::<Pooled>(
-        || {
-            let mut pool = bounded_pool();
-            Box::new(move |i| GkPoolBox::into_raw(alloc_spinning(&mut pool, i)))
-        },
+        || Alloc::FromPool { pool: bounded_pool() },
         // Safety: the node came from `GkPoolBox::into_raw` and the queue handed it out once.
         |job| drop(unsafe { GkPoolBox::from_raw(job) }),
     )
@@ -593,7 +597,7 @@ fn pooled_jobs() -> f64 {
 /// `jobs` with each node in a `Box`, allocated by the producer and freed by the worker.
 fn boxed_jobs() -> f64 {
     jobs::<Boxed>(
-        || Box::new(|i| NonNull::from(Box::leak(Box::new(Node::new(i))))),
+        || Alloc::FromHeap,
         // Safety: the node came from `Box::leak` and the queue handed it out once.
         |job| drop(unsafe { Box::from_raw(job.as_ptr()) }),
     )

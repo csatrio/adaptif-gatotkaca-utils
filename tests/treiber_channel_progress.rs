@@ -14,7 +14,7 @@
 
 use adaptif_gatotkaca_utils::{
     GkAsyncWaker, GkChannelMemory, GkHeapMemory, GkReceiver, GkSender, GkTaskWaker, GkThreadWaker, GkTreiberChannel,
-    GkTreiberChannelConfig, GkTreiberChannelError, GkTrySendError, GkWaker,
+    GkTreiberChannelConfig, GkTreiberChannelError, GkTrySendError, GkWaker, gk_dispatch,
 };
 
 use std::{
@@ -1135,14 +1135,36 @@ fn no_value_is_stranded_by_a_send_that_races_the_receivers_drop() {
 /// A value whose drop does what the test tells it to.
 struct Scripted {
     drops: Arc<AtomicUsize>,
-    on_drop: Option<Box<dyn FnOnce() + Send>>,
+    on_drop: Option<OnDrop>,
+}
+
+gk_dispatch! {
+    /// What a `Scripted` value does when it is dropped.
+    enum OnDrop {
+        fn run(self);
+        /// Unwinds with `planned_panic`.
+        Panic => planned_panic(),
+        /// Reports the thread it is dropped on.
+        Report { to: mpsc::Sender<thread::ThreadId> } => to.send(thread::current().id()).unwrap(),
+        /// Tries to send through `sender` and to create a sender, and counts the refusals.
+        UseChannel { sender: Weak<Mutex<Option<ScriptSender>>>, drops: Arc<AtomicUsize>, refused: Arc<AtomicUsize>, channel: Scripts } => {
+            let sender = sender.upgrade().unwrap();
+            let mut sender = sender.lock().unwrap();
+            let back = sender.as_mut().unwrap().try_send(Scripted { drops, on_drop: None });
+            assert!(matches!(back, Err(GkTrySendError::Closed(_))));
+            assert_eq!(channel.sender().err(), Some(GkTreiberChannelError::CLOSED));
+            refused.fetch_add(1, Ordering::SeqCst);
+        },
+        /// Drops the sender this value was sent through.
+        DropSender { own: Arc<Mutex<Option<ScriptSender>>> } => drop(own.lock().unwrap().take()),
+    }
 }
 
 impl Drop for Scripted {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
         if let Some(on_drop) = self.on_drop.take() {
-            on_drop();
+            on_drop.run();
         }
     }
 }
@@ -1162,8 +1184,7 @@ fn a_value_whose_drop_panics_strands_only_its_own_chain() {
     let mut senders = [channel.sender().unwrap(), channel.sender().unwrap(), channel.sender().unwrap()];
     let gone = channel.sender().unwrap();
     let drops = Arc::new(AtomicUsize::new(0));
-    let value =
-        |panics: bool| Scripted { drops: drops.clone(), on_drop: panics.then(|| Box::new(planned_panic) as Box<dyn FnOnce() + Send>) };
+    let value = |panics: bool| Scripted { drops: drops.clone(), on_drop: panics.then_some(OnDrop::Panic) };
     // The chain that is taken: one value is received, one panics, one is leaked.
     for panics in [false, true, false] {
         assert!(senders[0].try_send(value(panics)).is_ok());
@@ -1196,7 +1217,7 @@ fn values_are_dropped_on_the_thread_that_drops_the_receiver() {
     let rx = channel.receiver().unwrap();
     let mut tx = channel.sender().unwrap();
     let (report, dropped_on) = mpsc::channel();
-    let on_drop = Some(Box::new(move || report.send(thread::current().id()).unwrap()) as Box<dyn FnOnce() + Send>);
+    let on_drop = Some(OnDrop::Report { to: report });
     assert!(tx.try_send(Scripted { drops: Arc::default(), on_drop }).is_ok());
     let dropper = thread::spawn(move || drop(rx));
     let id = dropper.thread().id();
@@ -1217,18 +1238,9 @@ fn a_values_drop_may_use_the_channel() {
     let (first, mut second) = (channel.sender().unwrap(), channel.sender().unwrap());
     let first = Arc::new(Mutex::new(Some(first)));
     let send = |sender: &Weak<Mutex<Option<ScriptSender>>>| {
-        let (sender, drops, refused, channel) = (sender.clone(), drops.clone(), refused.clone(), channel.clone());
-        Scripted {
-            drops: drops.clone(),
-            on_drop: Some(Box::new(move || {
-                let sender = sender.upgrade().unwrap();
-                let mut sender = sender.lock().unwrap();
-                let back = sender.as_mut().unwrap().try_send(Scripted { drops, on_drop: None });
-                assert!(matches!(back, Err(GkTrySendError::Closed(_))));
-                assert_eq!(channel.sender().err(), Some(GkTreiberChannelError::CLOSED));
-                refused.fetch_add(1, Ordering::SeqCst);
-            })),
-        }
+        let on_drop =
+            OnDrop::UseChannel { sender: sender.clone(), drops: drops.clone(), refused: refused.clone(), channel: channel.clone() };
+        Scripted { drops: drops.clone(), on_drop: Some(on_drop) }
     };
     let (from_first, from_second) = (send(&Arc::downgrade(&first)), send(&Arc::downgrade(&first)));
     assert!(first.lock().unwrap().as_mut().unwrap().try_send(from_first).is_ok());
@@ -1236,7 +1248,7 @@ fn a_values_drop_may_use_the_channel() {
     // The value that owns `second` is in `second`'s own outbox, with one value before it and one after it.
     let carrier = Arc::new(Mutex::new(Some(second)));
     let own = carrier.clone();
-    let owner = Scripted { drops: drops.clone(), on_drop: Some(Box::new(move || drop(own.lock().unwrap().take()))) };
+    let owner = Scripted { drops: drops.clone(), on_drop: Some(OnDrop::DropSender { own }) };
     {
         let mut second = carrier.lock().unwrap();
         assert!(second.as_mut().unwrap().try_send(owner).is_ok());

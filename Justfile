@@ -7,10 +7,17 @@ export RUSTFLAGS := if os() == "macos" { "" } else if os_family() == "unix" { `c
 fmt:
     cargo fmt
 
-# Format, lints (default and loom cfg), docs: the fast gate for every change
-check:
+# Format, lints (default and loom cfg), no trait objects: the fast gate for every change
+check: no-dyn
     cargo fmt --check && cargo clippy --all-targets -- -D warnings
     CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg gk_loom" cargo clippy --all-targets -- -D warnings
+
+# No `dyn` (AGENTS.md): the word in any Rust file, or in the fenced code of README.md and AGENTS.md (prose may name it).
+# Several types in one place: `gk_dispatch!`; one type: a generic.
+no-dyn:
+    #!/usr/bin/env sh
+    hits=$(grep -rnw dyn --include='*.rs' src tests benches; awk '/^```/ { code = !code; next } code && /(^|[^A-Za-z0-9_])dyn([^A-Za-z0-9_]|$)/ { print FILENAME ":" FNR ": " $0 }' README.md AGENTS.md)
+    if [ -n "$hits" ]; then printf '%s\n' "$hits" "error: \`dyn\` is not allowed: use gk_dispatch! or a generic (AGENTS.md)" >&2; exit 1; fi
 
 # All tests, README.md and AGENTS.md examples included
 test:
