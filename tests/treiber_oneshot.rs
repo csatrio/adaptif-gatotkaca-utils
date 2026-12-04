@@ -242,6 +242,33 @@ fn a_dropped_sender_disconnects_the_receiver() {
     });
 }
 
+/// SD, then `try_recv` and a poll: each gives `DISCONNECTED`, sends the node home at once (a bounded pool of one
+/// hands it out again while the receiver still exists), and leaves the receiver spent.
+#[test]
+fn a_dropped_sender_disconnects_try_recv_and_the_future() {
+    let memory = Counting::default();
+    let mut pool = GkOneshotPool::<String, GkThreadWakeHandle, (), Counting>::with_memory(pool_config(1, 1, true), memory.clone()).unwrap();
+    let Ok((tx, mut rx)) = pool.oneshot(()) else { panic!("an empty bounded pool of one had no node") };
+    drop(tx);
+    assert_eq!(rx.try_recv(), Err(GkTreiberChannelError::DISCONNECTED));
+    assert!(pool.oneshot(()).is_ok(), "try_recv's DISCONNECTED did not send the node home");
+    assert_eq!(rx.try_recv(), Err(GkTreiberChannelError::DISCONNECTED), "spent");
+    drop((rx, pool));
+    assert_eq!(memory.blocks(), 0);
+
+    let memory = Counting::default();
+    let mut pool = GkOneshotPool::<String, Waker, (), Counting>::with_memory(pool_config(1, 1, true), memory.clone()).unwrap();
+    let Ok((tx, mut rx)) = pool.oneshot(()) else { panic!("an empty bounded pool of one had no node") };
+    let waker = Waker::from(Arc::new(Flag::default()));
+    assert!(poll(&mut rx, &waker).is_pending());
+    drop(tx);
+    assert_eq!(poll(&mut rx, &waker), Poll::Ready(Err(GkTreiberChannelError::DISCONNECTED)));
+    assert!(pool.oneshot(()).is_ok(), "the future's DISCONNECTED did not send the node home");
+    assert_eq!(poll(&mut rx, &waker), Poll::Ready(Err(GkTreiberChannelError::DISCONNECTED)), "spent");
+    drop((rx, pool));
+    assert_eq!(memory.blocks(), 0);
+}
+
 /// RD then S: `is_closed` turns true, and the send hands the value back (the sender recycles the node).
 #[test]
 fn a_send_to_a_dropped_receiver_hands_the_value_back() {
