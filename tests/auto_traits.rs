@@ -114,6 +114,25 @@ auto_traits! {
     TreiberStackIterator<Job>:     [true,  false, true,  true,  true];
 }
 
+// New in 0.18.0.                   [Send,  Sync,  Unpin, UnwindSafe, RefUnwindSafe]
+auto_traits! {
+    GkTreiberPoolConfig:           [true,  true,  true,  true,  true];
+    GkTreiberPool<Job>:            [true,  false, true,  true,  false];
+    GkTreiberPool<Job, GkRegionMemory>: [true, false, true, true, false];
+    GkPoolBox<Job>:                [true,  true,  true,  true,  true];
+    GkThreadWaiter:                [true,  true,  true,  true,  true];
+    GkThreadWakeHandle:            [true,  true,  true,  true,  true];
+    GkTaskThreadWaiter:            [false, false, true,  true,  true];
+    GkOneshotSlot<String>:         [true,  true,  true,  true,  true];
+    GkOneshotSlot<String, std::task::Waker>: [true, true, true, true, true];
+    GkOneshotAbandoned<String, GkThreadWakeHandle>: [true, true, true, true, true];
+    GkOneshotNode<String>:         [true,  true,  true,  false, false];
+    GkOneshotSender<String>:       [true,  false, true,  true,  true];
+    GkOneshotReceiver<String>:     [true,  false, true,  true,  true];
+    GkOneshotSender<String, std::task::Waker, String>:   [true, false, true, true, true];
+    GkOneshotReceiver<String, std::task::Waker, String>: [true, false, true, true, true];
+}
+
 /// What a user writes, and what stopped compiling when the two types lost `UnwindSafe`.
 #[test]
 fn a_sender_and_a_receiver_can_cross_catch_unwind() {
@@ -122,4 +141,12 @@ fn a_sender_and_a_receiver_can_cross_catch_unwind() {
     let mut sender = channel.sender().unwrap();
     assert!(std::panic::catch_unwind(move || sender.send(1)).unwrap().is_ok());
     assert_eq!(std::panic::catch_unwind(move || receiver.recv()).unwrap().unwrap(), 1);
+}
+
+/// The same for the two ends of a oneshot.
+#[test]
+fn the_two_ends_of_a_oneshot_can_cross_catch_unwind() {
+    let (tx, rx) = gk_oneshot::<u64, GkThreadWakeHandle>();
+    assert!(std::panic::catch_unwind(move || tx.send(1)).unwrap().is_ok());
+    assert_eq!(std::panic::catch_unwind(move || rx.recv(&mut GkThreadWaiter)).unwrap().unwrap(), 1);
 }

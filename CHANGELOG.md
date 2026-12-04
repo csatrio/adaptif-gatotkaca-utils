@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.18.0
+
+- Added the oneshot: `gk_oneshot()`, `gk_oneshot_with(payload)` and `GkTreiberPool::oneshot(payload)` make a
+  `GkOneshotSender` and a `GkOneshotReceiver` on one `GkOneshotNode`, which carries the payload to whoever answers
+  and has room for the answer. The node is a `TreiberNode`: push `sender.into_raw()` as a job of `GkTreiberMpmc`
+  (or a parking stack), or send the `GkOneshotSender` as a value through `GkTreiberChannel`, and wait on the
+  receiver: `recv(&mut waiter)` with any `GkWaiter`, `recv_timeout`, `try_recv`, or `.await` with `K = Waker`.
+  A job never run, a value never received and a dropped sender all end the wait with `DISCONNECTED`; a send
+  to a receiver that is gone hands the value back. From a pool a call allocates nothing, and the node goes home
+  when both ends are done. A call (a `u64` sent through `GkTreiberChannel` to one server thread and answered on a
+  pooled oneshot) takes 0.6 µs at the median and 1.1 µs at p99 on a Ryzen 5 4600G, and runs 1.5 M calls/s with
+  one client and 8.6 M with four: 2.2x to 4.8x crossbeam with a `bounded(1)` reply channel per call (p99 8.4 µs),
+  12x to 19x `std::sync::mpsc` with a `sync_channel(1)` per call. Against a oneshot from the heap, a pooled call
+  runs 1.2x to 1.3x as many calls with two and four clients, and 0.9x with one.
+- Added `GkWaiter` and `GkWakeHandle`: how the context that sent a job waits for its reply, and what wakes it. The
+  waiting context gives away an owned handle and keeps the waiter, so nothing is shared while a wake-up runs.
+  Shipped: `GkThreadWaiter` (an OS thread), `std::task::Waker` as a handle (async tasks), `GkTaskThreadWaiter` (a
+  thread that waits with a `Waker`). A green-thread runtime implements the two traits.
+- Added `GkOneshotSlot<T, K>`: the raw state machine of a oneshot, for a node of your own: one side completes it
+  with a value (or closes it), the other takes the value, waits for it through a `GkWaiter`, polls for it, or
+  abandons it. Each side learns from its last call whether the slot's memory is now its own.
+- Added `GkTreiberPool<N, M>` and `GkPoolBox<N>`: a pool of nodes for intrusive jobs. One thread owns the pool and
+  allocates from a private list with no atomic operation; any thread gives a node back with one compare-and-swap
+  (dropping the box does it); `free` on the owner's thread needs none. It starts with one block of `slab_nodes`,
+  grows by blocks of `grow_nodes` (or refuses, when `bounded`), and `shrink` frees the blocks whose nodes are all
+  at home. Nodes may outlive the pool. `GkPoolBox::into_raw` / `from_raw` carry a node through `GkTreiberMpmc`,
+  the parking stacks or a plain stack; `TreiberNode::drop_node` for such a node is `drop(GkPoolBox::from_raw(..))`.
+  For a 64-byte node on a Ryzen 5 4600G: alloc and free on one thread take 3.4 ns against 10.0 ns for `Box`; a
+  node freed on another thread (a bounded pool of 4096, through `GkTreiberChannel`) moves 25 M nodes/s against
+  6.4 M for `Box` (3.9x); 2 producers and 4 workers on `GkTreiberMpmc` run 39 M jobs/s against 12 M (3.2x).
+- The receiver reads one cache line per sender when it looks for jobs, not two: the link of its list of senders
+  now sits beside the outbox head. Measured against 0.17.1 on a Ryzen 5 4600G
+  (`oneshot-run/bench/02-channel-nodes.md`): no gain beyond the noise of the runs and no cost found. The one cell
+  the measurement flagged, `treiber 1:1` with one producer (-13.8%), follows where the scheduler puts the two
+  threads, as 0.17.1's own runs do. An idle sender still takes 64.8 KiB.
+- `GkReceiver::recv_timeout` no longer panics for a timeout too long to add to the clock (`Duration::MAX`): it
+  waits without a limit, as `std::sync::mpsc` does. Before, it panicked even when a value was ready.
+- A channel or job queue with more than `isize::MAX` handles aborts the process, as `Arc` does. Before, the
+  count could wrap on a 32-bit target (`mem::forget(channel.clone())` in a loop) and free the shared state under
+  the other handles.
+- Costs: code that does not use the new types runs 0.17.1's paths, apart from the receiver's walk of its senders
+  (above) and one comparison per `clone` of a channel or job queue (the handle count). Against 0.17.1 on the Ryzen 5
+  4600G, no cell of `bench_treiber_channel` is slower. In `bench_treiber_mpmc`, throughput with 2 producers and 4
+  workers measured 13.6 and 13.6 M jobs/s against 16.0 and 14.0 in the two pairs, with its timed code unchanged;
+  four more interleaved rounds overlap (0.17.1 14.0 to 16.3, 0.18.0 13.4 to 16.2), and in those rounds the cells
+  of that table move by -13.5% to +15.4% between the two builds (`oneshot-run/bench/06-oneshot.md`). A pool node
+  carries a header of at least 16 bytes before its value on 64-bit targets (its link and its pool), so `from_raw`
+  needs the pointer `into_raw` gave.
+- `just loom` runs the shipped pool and oneshot under loom: `tests/loom_pool.rs` (a return against the owner's
+  take, two returns, returns against the pool's drop) and `tests/loom_oneshot.rs` (the slot's completion and close
+  against a wait, a poll, a second poll and an abandon; the ends' send against the receive, the receiver's drop and
+  the future, the sender's drop against the receive, both ends dropped, a node coming home while its pool is
+  dropped). `just miri` runs `tests/treiber_pool.rs`, `tests/treiber_oneshot_slot.rs`, `tests/treiber_oneshot.rs`
+  and `tests/treiber_channel_nodes.rs`, and a forced interleaving of a pool return over a block at a reused address
+  (`src/reused_address_tests.rs`). Each part of the new protocols was removed or weakened in turn, and each change
+  made a named test, model or Miri run fail. (Two orderings of the pool, made `Relaxed`, pass loom, which cannot
+  tell them apart; Miri reports a data race.)
+
 ## 0.17.1
 
 - `GkReceiver::poll_recv` (and `recv_async`) no longer waits for a sender's wake-up. (With `GkRegionMemory`, a poll

@@ -14,13 +14,18 @@
 //! - [`treiber_parking`]: [`GkParkingStack`] and the bounded [`GkParkingQueue`], Treiber stacks whose head also says
 //!   whether the consumer is asleep, so a producer wakes it once per sleep instead of once per push.
 //! - [`treiber_channel::channel_waker`]: [`GkWaker`], how a channel's receiver sleeps and is woken (std threads by default, async
-//!   tasks through [`GkTaskWaker`], or your own thread pool or runtime).
+//!   tasks through [`GkTaskWaker`], or your own thread pool or runtime), and [`GkWaiter`] / [`GkWakeHandle`], how the sender
+//!   of a job waits for its reply.
 //! - [`treiber_channel::channel_memory`]: [`GkChannelMemory`], where a channel allocates (the heap by default, or a region you map
 //!   yourself through [`GkRegionMemory`]).
 //! - [`treiber_channel`]: [`GkTreiberChannel`], a many-producer single-consumer channel made of per-thread Treiber stacks.
 //! - [`treiber_channel::mpmc`]: [`GkTreiberMpmc`], a many-producer many-consumer job queue for thread pools: one lane per
 //!   producer, each worker reaps a whole lane of intrusive jobs at once, oldest first, and shares the rest so a blocked
 //!   worker does not hold it.
+//! - [`treiber_channel::pool`]: [`GkTreiberPool`], a pool of nodes one thread allocates from and any thread gives
+//!   back to, and [`GkPoolBox`], the node it hands out.
+//! - [`treiber_channel::oneshot`]: [`gk_oneshot`] and [`GkOneshotNode`], a oneshot whose node is the job itself: the
+//!   sender of a job waits on the node it sent, on a thread, a green thread or an async task.
 //!
 //! The crate's dependencies, [`crossbeam_utils`] and [`nohash_hasher`], are
 //! re-exported at the root, so you can use them without depending on them yourself.
@@ -39,10 +44,16 @@ pub mod treiber_stack;
 pub use fast_hashmap::{FastU64Map, SqliteFastU64Map};
 pub use refcounted::{GkIntrinsicRefCounted, GkRefCounted};
 pub use treiber_channel::channel_memory::{GkChannelMemory, GkHeapMemory, GkRegionError, GkRegionMemory};
-pub use treiber_channel::channel_waker::{GkAsyncWaker, GkTaskWaker, GkThreadWaker, GkWaker};
+pub use treiber_channel::channel_waker::{
+    GkAsyncWaker, GkTaskThreadWaiter, GkTaskWaker, GkThreadWaiter, GkThreadWakeHandle, GkThreadWaker, GkWaiter, GkWakeHandle, GkWaker,
+};
 pub use treiber_channel::mpmc::{
     GK_MPMC_MAX_CHAINS, GK_MPMC_MAX_LANES, GK_MPMC_RESCUE_AFTER, GkMpmcChain, GkMpmcLane, GkTreiberMpmc, GkTreiberMpmcConfig,
 };
+pub use treiber_channel::oneshot::{
+    GkOneshotAbandoned, GkOneshotNode, GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkOneshotSlot, gk_oneshot, gk_oneshot_with,
+};
+pub use treiber_channel::pool::{GK_POOL_GROW_NODES, GK_POOL_SLAB_NODES, GkPoolBox, GkTreiberPool, GkTreiberPoolConfig};
 pub use treiber_channel::{
     GK_GROW_NODES, GK_LIFO_SHORT_CHAIN, GK_RETURN_BATCH, GK_SLAB_NODES, GK_SPIN_POLLS, GkReceiver, GkRecvFuture, GkSender,
     GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError, GkTrySendError,

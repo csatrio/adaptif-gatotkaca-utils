@@ -319,6 +319,18 @@ fn recv_timeout_returns_timeout_when_empty() {
 }
 
 #[test]
+fn recv_timeout_with_the_longest_duration_does_not_panic() {
+    within(10, || {
+        let channel = GkTreiberChannel::<u64>::new();
+        let mut sender = channel.sender().unwrap();
+        let mut receiver = channel.receiver().unwrap();
+        sender.send(7).unwrap();
+        // `Instant::now() + Duration::MAX` overflows the clock: the call must wait without a limit, not panic.
+        assert_eq!(receiver.recv_timeout(Duration::MAX), Ok(7));
+    });
+}
+
+#[test]
 fn blocked_receiver_is_woken_by_a_send() {
     within(20, || {
         let channel = GkTreiberChannel::<u64>::new();
