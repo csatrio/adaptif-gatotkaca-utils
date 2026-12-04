@@ -1,0 +1,19 @@
+ 12:40:47 up 2 days, 16:10,  1 user,  load average: 1,66, 0,94, 0,92
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_oneshot.rs (target/release/build/adaptif-gatotkaca-utils/42a7ed0f1227cd56/out/bench_treiber_oneshot-42a7ed0f1227cd56)
+
+running 1 test
+test bench_oneshot_calls ... 
+oneshot calls: thousand calls per second (median of 5; 100000 calls per client, u64 -> u64 + 1)
+         clients          1          2          4   1 client round trip p50 / p99 / max, µs (run with the median p50)
+treiber + pooled     1536.3     4763.2     8611.3   0.6 / 1.1 / 69.7
+  treiber + heap     1698.7     3754.3     7252.9   0.6 / 1.1 / 8.8
+ cb + bounded(1)      664.2     1057.2     1746.4   0.9 / 8.0 / 68.7
+   std + sync(1)      124.3      281.4      458.5   7.9 / 10.7 / 242.4
+   mpmc + pooled     1733.4     3628.3     5918.5   0.5 / 1.0 / 27.7
+      cb workers      804.1     1649.1     3150.3   0.8 / 4.7 / 29.3
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 19.29s
+
+exit=0 secs=19.337957136

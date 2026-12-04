@@ -15,6 +15,9 @@
   grows by blocks of `grow_nodes` (or refuses, when `bounded`), and `shrink` frees the blocks whose nodes are all
   at home. Nodes may outlive the pool. `GkPoolBox::into_raw` / `from_raw` carry a node through `GkTreiberMpmc`,
   the parking stacks or a plain stack; `TreiberNode::drop_node` for such a node is `drop(GkPoolBox::from_raw(..))`.
+  For a 64-byte node on a Ryzen 5 4600G: alloc and free on one thread take 3.4 ns against 10.0 ns for `Box`; a
+  node freed on another thread (a bounded pool of 4096, through `GkTreiberChannel`) moves 25 M nodes/s against
+  6.4 M for `Box` (3.9x); 2 producers and 4 workers on `GkTreiberMpmc` run 39 M jobs/s against 12 M (3.2x).
 - Added `GkWaiter` and `GkWakeHandle`: how the context that sent a job waits for its reply, and what wakes it. The
   waiting context gives away an owned handle and keeps the waiter, so nothing is shared while a wake-up runs.
   Shipped: `GkThreadWaiter` (an OS thread), `std::task::Waker` as a handle (async tasks), `GkTaskThreadWaiter` (a
@@ -29,7 +32,11 @@
   receiver: `recv(&mut waiter)` with any `GkWaiter`, `recv_timeout`, `try_recv`, or `.await` with `K = Waker`.
   A job never run, a value never received and a dropped sender all end the wait with `DISCONNECTED`; a send
   to a receiver that is gone hands the value back. From a pool a call allocates nothing, and the node goes home
-  when both ends are done.
+  when both ends are done. A call (a `u64` sent through `GkTreiberChannel` to one server thread and answered on a
+  pooled oneshot) takes 0.6 µs at the median and 1.1 µs at p99 on a Ryzen 5 4600G, and runs 1.5 M calls/s with
+  one client and 8.6 M with four: 2.2x to 4.8x crossbeam with a `bounded(1)` reply channel per call (p99 8.4 µs),
+  12x to 19x `std::sync::mpsc` with a `sync_channel(1)` per call. Against a oneshot from the heap, a pooled call
+  runs 1.2x to 1.3x as many calls with two and four clients, and 0.9x with one.
 
 ## 0.17.1
 

@@ -1,0 +1,16 @@
+ 12:41:06 up 2 days, 16:10,  1 user,  load average: 1,82, 1,03, 0,95
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_oneshot.rs (target/release/build/adaptif-gatotkaca-utils/42a7ed0f1227cd56/out/bench_treiber_oneshot-42a7ed0f1227cd56)
+
+running 1 test
+test bench_pool_nodes ... 
+pool nodes: 64-byte nodes, GkTreiberPool against Box (median of 5)
+                                            case         pool          Box pool / Box
+          same thread: alloc + free, ns per pair         3.39         9.99      0.34x
+    other thread frees (bounded 4096), M nodes/s        25.53         6.40      3.99x
+          jobs: 2 producers, 4 workers, M jobs/s        38.91        11.77      3.31x
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.78s
+
+exit=0 secs=1.828711287

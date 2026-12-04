@@ -1,0 +1,35 @@
+ 12:41:16 up 2 days, 16:10,  1 user,  load average: 1,70, 1,03, 0,95
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_oneshot.rs (target/release/build/adaptif-gatotkaca-utils/42a7ed0f1227cd56/out/bench_treiber_oneshot-42a7ed0f1227cd56)
+
+running 3 tests
+test bench_oneshot_calls ... 
+oneshot calls: thousand calls per second (median of 5; 100000 calls per client, u64 -> u64 + 1)
+         clients          1          2          4   1 client round trip p50 / p99 / max, µs (run with the median p50)
+treiber + pooled     1527.8     4753.2     8561.6   0.6 / 1.1 / 46.3
+  treiber + heap     1627.1     3903.1     7459.7   0.6 / 1.1 / 35.1
+ cb + bounded(1)      661.4     1074.5     1883.0   0.9 / 7.0 / 42.8
+   std + sync(1)      123.6      273.3      452.0   7.9 / 10.6 / 419.0
+   mpmc + pooled     1743.1     3663.8     5896.7   0.5 / 1.0 / 18.3
+      cb workers      806.3     1611.2     3005.5   0.8 / 4.4 / 26.0
+ok
+test bench_pool_nodes ... 
+pool nodes: 64-byte nodes, GkTreiberPool against Box (median of 5)
+                                            case         pool          Box pool / Box
+          same thread: alloc + free, ns per pair         3.39         9.98      0.34x
+    other thread frees (bounded 4096), M nodes/s        25.55         6.44      3.97x
+          jobs: 2 producers, 4 workers, M jobs/s        38.84        12.30      3.16x
+ok
+test bench_spin_polls ... 
+spin_polls: ping-pong round trip, µs (30000 round trips, unbounded treiber, run with the median p50 of 5)
+spin_polls       p50       p99       max
+         0       7.5       8.6      38.7
+         1       7.4      10.5     233.7
+         4       7.5       9.9      40.9
+        16       0.7       1.2      34.9
+        64       0.7       1.1      15.5
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.87s
+
+exit=0 secs=24.920166537

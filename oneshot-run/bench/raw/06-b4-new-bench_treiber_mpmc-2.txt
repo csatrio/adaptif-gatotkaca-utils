@@ -1,0 +1,44 @@
+ 12:45:19 up 2 days, 16:14,  1 user,  load average: 4,00, 2,58, 1,60
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_mpmc.rs (target/oneshot/new-target/release/build/adaptif-gatotkaca-utils/e0bf07b310aa2ffe/out/bench_treiber_mpmc-e0bf07b310aa2ffe)
+
+running 3 tests
+test bench_mpmc_blocking ... 
+blocking: 20000 jobs per producer, one in 500 sleeps 1ms; wall time, median of 5
+   P    C      treiber    reap-only   cb channel  cb injector     cb deque   (ms)
+   1    4         11.5         26.4         11.3         11.3         11.1   ideal 10.0
+   2    8         11.9         20.0         11.6         11.6         11.2   ideal 10.0
+   4    8         23.0         43.7         22.5         22.4         22.2   ideal 20.0
+ok
+test bench_mpmc_parking ... 
+parking pool, continuous producers, empty jobs: millions of jobs per second, median of 5
+   P    C          rmw        fence   cb channel
+   1    2          5.2          5.3          6.0
+   1    4          5.4          5.5          4.6
+   2    4          9.6         10.1          6.4
+   4    4         21.6         20.4          7.4
+
+parking pool, bursty producers (400 bursts of 16, 50µs apart): push-to-run latency p50 / p99 in microseconds, run with the median p50 of 5
+   P    C              rmw            fence       cb channel
+   1    2       3.3 / 15.2       3.0 / 15.6       2.6 / 15.2
+   1    4        2.1 / 6.6        2.3 / 7.7        1.2 / 5.1
+   2    4        3.1 / 6.2       3.1 / 14.3        0.9 / 4.7
+   4    4        3.2 / 6.6        3.2 / 6.0        0.8 / 4.5
+ok
+test bench_mpmc_throughput ... 
+throughput, empty jobs: millions of jobs per second, median of 5
+   P    C      treiber    reap-only   cb channel  cb injector     cb deque   (M jobs/s)
+   1    2         19.7         49.1          5.7          5.0         14.3
+   1    4         12.6         23.3          8.0          5.6         15.9
+   1    8         15.2         22.9          7.6          7.9         23.6
+   2    2         17.3         15.6          6.0          5.3         14.3
+   2    4         13.6         20.4          8.4          5.7         16.3
+   2    8         12.9         23.2          8.3          8.2         23.8
+   4    2         20.7         19.8          6.1          5.6         15.0
+   4    4         16.6         18.9          9.0          6.0         16.9
+   4    8         16.7         21.1          8.4          8.5         24.5
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 40.95s
+
+exit=0 secs=41.002443407

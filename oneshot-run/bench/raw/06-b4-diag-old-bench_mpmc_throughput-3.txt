@@ -1,0 +1,22 @@
+ 12:48:21 up 2 days, 16:17,  1 user,  load average: 3,91, 3,07, 1,96
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_mpmc.rs (target/release/build/adaptif-gatotkaca-utils/378bdbc35f44047e/out/bench_treiber_mpmc-378bdbc35f44047e)
+
+running 1 test
+test bench_mpmc_throughput ... 
+throughput, empty jobs: millions of jobs per second, median of 5
+   P    C      treiber    reap-only   cb channel  cb injector     cb deque   (M jobs/s)
+   1    2         21.0         33.4          6.4          5.2         14.2
+   1    4         10.0         24.8          7.1          5.6         15.7
+   1    8         14.2         20.5          8.1          7.9         23.5
+   2    2         16.0         19.0          5.7          5.3         14.7
+   2    4         15.2         20.1          8.8          6.0         15.9
+   2    8         15.1         21.9          8.1          8.3         23.9
+   4    2         21.3         22.6          5.4          5.4         15.0
+   4    4         17.6         17.9          9.4          6.0         16.8
+   4    8         16.4         20.2          8.7          8.5         24.6
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 31.44s
+
+exit=0 secs=31.527400306
