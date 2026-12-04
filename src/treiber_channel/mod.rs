@@ -1193,8 +1193,8 @@ pub struct GkSender<T, W: GkWaker = GkThreadWaker, M: GkChannelMemory = GkHeapMe
     channel: *const GkThreadChannel<T, M>,
     /// Empty nodes ready to fill; only this sender touches them.
     local: *mut GkJobNode<T, M>,
-    /// Nodes this sender never used: `fresh_left` of them, from `fresh` on, in the slab or in the chunk grown last.
-    /// Their memory is untouched until they are handed out, one at a time, before the inbox is looked at.
+    /// Nodes of the slab this sender never used: `fresh_left` of them, from `fresh` on. Their memory is untouched
+    /// until they are handed out, one at a time, before the inbox is looked at. A chunk is written whole when it grows.
     fresh: *mut GkJobNode<T, M>,
     fresh_left: usize,
     /// This sender's own task cell, swapped for the receiver's when it wakes a task (see [`wake_slot`]).
@@ -1312,13 +1312,13 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
     /// A node this sender never used, if one is left. Its link is written here; its payload stays uninitialised.
     #[inline(always)]
     fn take_fresh(&mut self) -> Option<*mut GkJobNode<T, M>> {
-        // BRANCH: the slab and the last chunk are used up
+        // BRANCH: the slab is used up
         if self.fresh_left == 0 {
             return None;
         }
         let node = self.fresh;
-        // Safety: `fresh_left` nodes from `fresh` on lie in one block of this thread channel and were never handed
-        // out, so the node is ours and `add(1)` stays in the block or one past its end.
+        // Safety: `fresh_left` nodes from `fresh` on lie in the slab of this thread channel and were never handed
+        // out, so the node is ours and `add(1)` stays in the slab or one past its end.
         unsafe {
             (&raw mut (*node).next).write(Link::new(ptr::null_mut()));
             self.fresh = node.add(1);
@@ -1343,14 +1343,17 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
             return None;
         }
         // BRANCH: the memory is exhausted; like a full bounded channel, wait for a node to come home
-        self.grow()?;
-        self.take_fresh()
+        let node = self.grow()?;
+        // Safety: the chunk's nodes are ours.
+        self.local = unsafe { (*node).next.load(Ordering::Relaxed) };
+        Some(node)
     }
 
-    /// Adds a chunk of `grow_nodes` nodes (one allocation), which become the fresh nodes, or returns `None` if the
-    /// memory is exhausted. Called only when `local`, the fresh nodes and the inbox are empty, so no fresh node is lost.
+    /// Adds a chunk of `grow_nodes` nodes (one allocation) to the empty `local` list and returns its first node, or
+    /// `None` if the memory is exhausted. Unlike the slab, the chunk is written whole here: a sender that grows is busy,
+    /// and writing its nodes one at a time on first use measured slower (`oneshot-run/bench/02-channel-nodes.md`).
     #[cold]
-    fn grow(&mut self) -> Option<()> {
+    fn grow(&mut self) -> Option<*mut GkJobNode<T, M>> {
         let len = self.grow_nodes;
         let (layout, _) = chunk_layout::<T, M>(len)?;
         let chunk = self.shared.memory.allocate(layout)?.as_ptr().cast::<GkChunk>();
@@ -1360,10 +1363,17 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
         unsafe { chunk.write(GkChunk { next: chunks.load(Ordering::Relaxed), len, home: 0 }) };
         chunks.store(chunk, Ordering::Relaxed);
         self.allocated += len;
-        // The nodes stay unwritten until `take_fresh` hands them out.
-        self.fresh = chunk_nodes::<T, M>(chunk);
-        self.fresh_left = len;
-        Some(())
+        let first = chunk_nodes::<T, M>(chunk);
+        // BRANCH: one iteration per node of the chunk (`len >= 1`: the config refuses `grow_nodes == 0` unbounded)
+        for i in 0..len {
+            // Safety: fresh memory for `len` nodes after the header, which nothing else references; `i + 1` is at most
+            // one past the end.
+            unsafe {
+                let next = if i + 1 < len { first.add(i + 1) } else { ptr::null_mut() };
+                first.add(i).write(GkJobNode { next: Link::new(next), payload: MaybeUninit::uninit() });
+            }
+        }
+        Some(first)
     }
 
     /// Frees the chunks this sender grew into whose nodes are all at home (not sent, or sent and received), and
@@ -1395,14 +1405,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
                 (*chunk).home = 0;
                 chunk = (*chunk).next;
             }
-            // The nodes never used are at home too. They are in one block: a chunk, or the slab (which is never freed).
-            // `fresh` is looked up only while `fresh_left > 0`: one past the end of a block may be the first address of
-            // another.
-            let fresh_chunk = if self.fresh_left == 0 { ptr::null_mut() } else { Self::chunk_of(first, ptr::null_mut(), self.fresh) };
-            // BRANCH: the fresh nodes are in a chunk
-            if !fresh_chunk.is_null() {
-                (*fresh_chunk).home += self.fresh_left;
-            }
+            // The nodes never used are in the slab, which is never freed: they take no part here.
             let mut hint = ptr::null_mut();
             let mut node = self.local;
             while !node.is_null() {
@@ -1427,8 +1430,6 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
                 node = next;
             }
             self.local = kept;
-            // The loop below frees the chunk of the fresh nodes if all its nodes are at home.
-            let fresh_freed = !fresh_chunk.is_null() && (*fresh_chunk).home == (*fresh_chunk).len;
             // Unlink and free the chunks that are entirely at home.
             let (mut freed, mut link, mut chunk) = (0, chunks.as_ptr(), first);
             while !chunk.is_null() {
@@ -1442,10 +1443,6 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
                     link = &raw mut (*chunk).next;
                 }
                 chunk = next;
-            }
-            // BRANCH: the chunk of the fresh nodes was freed, so `fresh` points into freed memory
-            if fresh_freed {
-                self.fresh_left = 0;
             }
             self.allocated -= freed;
             freed

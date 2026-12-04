@@ -1,6 +1,6 @@
-//! A sender's own nodes: a node is first written when it is first used, and fresh nodes are counted where the sender
-//! counts the nodes at home (`shrink`, the sender's drop). Small enough for Miri, where a stale fresh pointer is a use
-//! after free and a miscount is a leak.
+//! A sender's own nodes: a node is first written when it is first used, and fresh nodes are counted with the nodes at
+//! home when the sender is dropped. Small enough for Miri, where a node of a freed chunk used again is a use after free
+//! and a miscount is a leak.
 
 // ==== Import Definition ====
 
@@ -99,9 +99,16 @@ impl Poisoned {
 
 /// The bytes of a block that is still out. Read on the thread that owns the channel, while no other thread uses it.
 fn bytes(block: Block) -> Vec<u8> {
-    // Safety: the block is out (so valid for `size` bytes), every byte was written by the fill or the channel, and the
-    // channel's threads are not running.
-    (0..block.size).map(|i| unsafe { block.ptr.as_ptr().add(i).read() }).collect()
+    bytes_in(block, 0..block.size)
+}
+
+/// The bytes in `range` of a block that is still out, read as [`bytes`] reads them. Every byte in `range` must be
+/// initialised: the payload of a node the channel wrote whole (`MaybeUninit::uninit()`) is not, and is not read.
+fn bytes_in(block: Block, range: std::ops::Range<usize>) -> Vec<u8> {
+    assert!(range.end <= block.size, "range {range:?} past the block of {} bytes", block.size);
+    // Safety: the block is out and `range` lies inside it; the caller reads only bytes the fill or the channel
+    // initialised, and the channel's threads are not running.
+    range.map(|i| unsafe { block.ptr.as_ptr().add(i).read() }).collect()
 }
 
 /// The offsets in `range` whose byte is no longer the poison.
@@ -159,7 +166,7 @@ fn a_send_touches_only_the_node_it_uses() {
 }
 
 #[test]
-fn a_grown_chunk_is_touched_node_by_node() {
+fn a_grown_chunk_is_written_when_it_grows() {
     within(10, || {
         const GROW: usize = 8;
         let memory = Poisoned::default();
@@ -173,12 +180,22 @@ fn a_grown_chunk_is_touched_node_by_node() {
         sender.try_send(u64::MAX).unwrap();
         let grown: Vec<Block> = memory.blocks().into_iter().filter(|block| !before.contains(block)).collect();
         assert_eq!(grown.len(), 1, "the third send grows by one block");
-        let chunk = bytes(grown[0]);
+        let chunk = grown[0];
         // The chunk is its header, then `GROW` nodes.
-        let header = chunk.len() - GROW * NODE;
-        assert!(!written(&chunk, 0..header).is_empty(), "the chunk's header was not written");
-        assert!(!written(&chunk, header..header + NODE).is_empty(), "the chunk's first node was not written");
-        assert_untouched(&chunk, header + NODE..chunk.len(), "the send wrote past the first node of the chunk");
+        let header = chunk.size - GROW * NODE;
+        let head = bytes_in(chunk, 0..header);
+        assert!(!written(&head, 0..header).is_empty(), "the chunk's header was not written");
+        // Only the links are read: the payloads of a chunk written whole are uninitialised. The node's field order is
+        // not fixed, so the link is the half of node 0 that is not its payload (`u64::MAX`, which no pointer is).
+        let first = bytes_in(chunk, header..header + NODE);
+        let payload_first = first[..8].iter().all(|&b| b == 0xFF);
+        assert_ne!(payload_first, first[8..].iter().all(|&b| b == 0xFF), "node 0 holds the payload in exactly one half");
+        let link = if payload_first { 8 } else { 0 };
+        for i in 0..GROW {
+            let at = header + i * NODE + link;
+            let link_bytes = bytes_in(chunk, at..at + 8);
+            assert!(!written(&link_bytes, 0..8).is_empty(), "node {i} of the chunk was not written when it grew");
+        }
         drop((sender, receiver, channel));
     });
 }
@@ -218,7 +235,7 @@ fn shrink_keeps_a_chunk_with_a_node_away() {
         let mut sender = channel.sender().unwrap();
         sender.try_send(0).unwrap();
         sender.try_send(1).unwrap();
-        // BRANCH: one chunk node is away, so its three fresh neighbours do not make the chunk free
+        // BRANCH: one chunk node is away, so its three unused neighbours do not make the chunk free
         assert_eq!(sender.shrink(), 0);
         assert_eq!(sender.allocated(), 5);
         assert_eq!(receiver.recv().unwrap(), 0);
