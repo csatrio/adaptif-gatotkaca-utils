@@ -85,7 +85,7 @@
 use super::{
     GkTreiberChannelError, alloc_value,
     channel_memory::{GkChannelMemory, GkHeapMemory},
-    free_value,
+    free_value, retained,
 };
 use crate::treiber_stack::{TreiberNode, expose, reverse_chain};
 use crossbeam_utils::{Backoff, CachePadded};
@@ -604,7 +604,7 @@ impl<N: TreiberNode, M: GkChannelMemory> Clone for GkMpmcRef<N, M> {
     #[inline]
     fn clone(&self) -> Self {
         // Relaxed: a new handle is made from a live one, which keeps the state alive.
-        self.refs.fetch_add(1, Ordering::Relaxed);
+        retained(self.refs.fetch_add(1, Ordering::Relaxed));
         Self { ptr: self.ptr }
     }
 }

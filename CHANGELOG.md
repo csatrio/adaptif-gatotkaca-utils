@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.0
+
+- `GkReceiver::recv_timeout` no longer panics for a timeout too long to add to the clock (`Duration::MAX`): it
+  waits without a limit, as `std::sync::mpsc` does. Before, it panicked even when a value was ready.
+- A channel or job queue with more than `isize::MAX` handles aborts the process, as `Arc` does. Before, the
+  count could wrap on a 32-bit target (`mem::forget(channel.clone())` in a loop) and free the shared state under
+  the other handles.
+
 ## 0.17.1
 
 - `GkReceiver::poll_recv` (and `recv_async`) no longer waits for a sender's wake-up. (With `GkRegionMemory`, a poll

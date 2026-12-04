@@ -111,6 +111,8 @@ pub mod channel_waker;
 pub mod mpmc;
 #[cfg(all(test, not(gk_loom)))]
 mod registry_tests;
+#[cfg(all(test, not(gk_loom)))]
+mod retain_tests;
 mod wake_slot;
 
 use crate::treiber_stack::TreiberNode;
@@ -393,6 +395,23 @@ fn snooze(_backoff: &Backoff) {
     // Loom must be told that only another thread can make progress.
     #[cfg(gk_loom)]
     loom::thread::yield_now();
+}
+
+/// Call with what a handle count was before it was raised by one. Aborts the process if there are more than
+/// `isize::MAX` handles: a count that wrapped would free the state while handles use it, and `mem::forget` makes
+/// such a count reachable on a 32-bit target without using memory. (`Arc` does the same.)
+#[inline]
+pub(super) fn retained(before: usize) {
+    // BRANCH: more handles than any program can hold
+    if handle_limit_passed(before) {
+        std::process::abort();
+    }
+}
+
+/// True if a handle count that was `before` may not be raised any further.
+#[inline(always)]
+const fn handle_limit_passed(before: usize) -> bool {
+    before > isize::MAX as usize
 }
 
 /// Runs steps of a `Drop` that call user code and keeps the first panic for the end, so a panic skips none of the
@@ -917,7 +936,7 @@ impl<T, W: GkWaker, M: GkChannelMemory> Clone for GkSharedRef<T, W, M> {
     #[inline]
     fn clone(&self) -> Self {
         // Relaxed: a new handle is made from a live one, which keeps the state alive.
-        self.refs.fetch_add(1, Ordering::Relaxed);
+        retained(self.refs.fetch_add(1, Ordering::Relaxed));
         Self { ptr: self.ptr }
     }
 }
@@ -1555,9 +1574,11 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkReceiver<T, W, M> {
     }
 
     /// Like [`recv`](Self::recv) but gives up with `TIMEOUT` after `timeout`, also while it can't sleep. (A custom
-    /// [`GkWaker::park`] must keep to the timeout it is given.)
+    /// [`GkWaker::park`] must keep to the timeout it is given.) A timeout too long for the clock to add
+    /// (`Duration::MAX`) waits without a limit.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<T, GkTreiberChannelError> {
-        self.recv_until(Some(Instant::now() + timeout))
+        // A timeout the clock cannot add is no deadline at all.
+        self.recv_until(Instant::now().checked_add(timeout))
     }
 
     /// The next job's value if one is ready.

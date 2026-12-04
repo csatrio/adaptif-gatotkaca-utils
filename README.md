@@ -18,7 +18,7 @@ developed by [PT Adaptif Sinergi Dinamis](https://adaptif.co.id/).
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-utils = "0.17"
+adaptif-gatotkaca-utils = "0.18"
 ```
 
 The crate re-exports its dependencies, `crossbeam_utils` and `nohash_hasher`,
