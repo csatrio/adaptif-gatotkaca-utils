@@ -6,12 +6,12 @@
 //! - `inbox`: empty nodes coming home from the receiver.
 //! - `outbox`: filled nodes submitted to the receiver. The owner pushes, the receiver takes the whole chain.
 //!
-//! A sender takes a node from `local`, else takes the whole `inbox` into `local`, else grows. Each thread channel
-//! starts with one slab of [`GkTreiberChannelConfig::slab_nodes`] nodes, so a warm sender never allocates. A node is
-//! first written when it is first used, so a sender that sends little touches little of its slab. An unbounded
-//! sender that runs out grows by a whole chunk of [`GkTreiberChannelConfig::grow_nodes`] nodes in one allocation, never
-//! one node at a time. Like a `Vec`, it keeps what it grew into (no allocate / free churn under bursts) until it is
-//! dropped, or until [`GkSender::shrink`] frees the chunks whose nodes are all at home.
+//! A sender takes a node from `local`, else one it never used, else takes the whole `inbox` into `local`, else grows.
+//! Each thread channel starts with one slab of [`GkTreiberChannelConfig::slab_nodes`] nodes, so a warm sender never
+//! allocates. A node is first written when it is first used, so a sender that sends little touches little of its slab.
+//! An unbounded sender that runs out grows by a whole chunk of [`GkTreiberChannelConfig::grow_nodes`] nodes in one
+//! allocation, never one node at a time. Like a `Vec`, it keeps what it grew into (no allocate / free churn under
+//! bursts) until it is dropped, or until [`GkSender::shrink`] frees the chunks whose nodes are all at home.
 //!
 //! # Ownership of the payload
 //!
@@ -1496,7 +1496,7 @@ impl<T: Send, W: GkWaker, M: GkChannelMemory> GkSender<T, W, M> {
 impl<T, W: GkWaker, M: GkChannelMemory> Drop for GkSender<T, W, M> {
     fn drop(&mut self) {
         let channel = self.channel;
-        // Count the nodes that are home (they are freed with the channel, slab and chunks alike); the fresh ones are.
+        // Count the nodes that are home (they are freed with the channel, slab and chunks alike); the fresh ones are home too.
         // Safety: the local chain is ours.
         let mut home = unsafe { count_chain(self.local) } + self.fresh_left;
         // Closing the inbox: from now on a returning batch sees `orphan()` and releases counts instead.

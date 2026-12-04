@@ -1,0 +1,28 @@
+Before the run:  08:29:15 up 2 days, 11:58,  1 user,  load average: 3,10, 2,19, 1,63
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_channel_memory.rs (target/oneshot/new-target/release/build/adaptif-gatotkaca-utils/f67d39f6c4ca8e91/out/bench_treiber_channel_memory-f67d39f6c4ca8e91)
+
+running 1 test
+test treiber_channel_memory_vs_the_rest ... 
+heap KiB (live bytes above the pre-channel baseline); unbounded channels queue 200000 u64 per producer,
+bounded ones fill up to their bound (4096 per producer for treiber, 4096 in total for crossbeam)
+producers channel            queued       idle      backlog    drained    closed  backlog B/msg
+        1 treiber            200000       64.9       3138.0       64.9       0.0           15.7
+        1 treiber b4096        4096       64.9         64.9       64.9       0.0            0.0
+        1 cb unbounded       200000        0.5       3176.1        1.0       0.0           16.3
+        1 cb b4096             4096       64.6         64.6       64.6       0.0            0.0
+        1 std mpsc           200000        0.5       3176.1        1.0       0.0           16.3
+        4 treiber            800000      258.2      12550.7      258.2       0.0           15.7
+        4 treiber b4096       16384      258.2        258.2      258.2       0.0            0.0
+        4 cb unbounded       800000        0.6      12702.5        1.1       0.0           16.3
+        4 cb b4096             4096       64.7         64.7       64.7       0.0            0.0
+        4 std mpsc           800000        0.6      12702.5        1.1       0.0           16.3
+       16 treiber           3200000     1031.8      50201.8     1031.8       0.0           15.7
+       16 treiber b4096       65536     1031.8       1031.8     1031.8       0.0            0.0
+       16 cb unbounded      3200000        0.8      50807.4        1.4       0.0           16.3
+       16 cb b4096             4096       64.9         65.0       65.0       0.0            0.0
+       16 std mpsc          3200000        0.8      50807.4        1.4       0.0           16.3
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+
