@@ -1,0 +1,21 @@
+Before the run:  09:42:51 up 2 days, 13:12,  1 user,  load average: 2,42, 1,76, 1,81
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/bench_treiber_channel_nodes.rs (target/oneshot/new-target/release/build/adaptif-gatotkaca-utils/df9cf3a11f719975/out/bench_treiber_channel_nodes-df9cf3a11f719975)
+
+running 2 tests
+test bench_idle_senders ... 
+idle senders, M msgs/s (median of 5; one sender sends 500000 u64, the others send nothing)
+ senders   M msgs/s
+     256      63.71
+       1      45.75
+ok
+test bench_sender_churn ... 
+sender churn, ns per round (median of 5; 20000 rounds of create, send one u64, drop)
+slab_nodes     ns/round
+        64         1252
+      4096         6828
+     65536        91652
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.06s
+

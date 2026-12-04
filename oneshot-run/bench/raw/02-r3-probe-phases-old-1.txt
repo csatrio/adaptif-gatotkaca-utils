@@ -1,0 +1,44 @@
+PROBE throughput treiber P1: wall 0.055 s
+PROBE throughput treiber 1:1 P1: wall 0.058 s
+PROBE throughput treiber b4096 P1: wall 0.059 s
+PROBE throughput treiber lifo P1: wall 0.066 s
+PROBE throughput cb unbounded P1: wall 0.097 s
+PROBE throughput cb b4096 P1: wall 0.066 s
+PROBE throughput std mpsc P1: wall 0.089 s
+PROBE throughput treiber P2: wall 0.031 s
+PROBE throughput treiber b4096 P2: wall 0.056 s
+PROBE throughput treiber lifo P2: wall 0.055 s
+PROBE throughput cb unbounded P2: wall 0.131 s
+PROBE throughput cb b4096 P2: wall 0.516 s
+PROBE throughput std mpsc P2: wall 0.425 s
+PROBE throughput treiber P3: wall 0.052 s
+PROBE throughput treiber b4096 P3: wall 0.049 s
+PROBE throughput treiber lifo P3: wall 0.036 s
+PROBE throughput cb unbounded P3: wall 0.166 s
+PROBE throughput cb b4096 P3: wall 1.002 s
+PROBE throughput std mpsc P3: wall 0.820 s
+PROBE throughput treiber P4: wall 0.074 s
+PROBE throughput treiber b4096 P4: wall 0.059 s
+PROBE throughput treiber lifo P4: wall 0.052 s
+PROBE throughput cb unbounded P4: wall 0.232 s
+PROBE throughput cb b4096 P4: wall 1.338 s
+PROBE throughput std mpsc P4: wall 0.971 s
+PROBE throughput treiber P5: wall 0.099 s
+PROBE throughput treiber b4096 P5: wall 0.074 s
+PROBE throughput treiber lifo P5: wall 0.070 s
+PROBE throughput cb unbounded P5: wall 0.295 s
+PROBE throughput cb b4096 P5: wall 1.676 s
+PROBE throughput std mpsc P5: wall 1.074 s
+PROBE throughput treiber P6: wall 0.124 s
+PROBE throughput treiber b4096 P6: wall 0.105 s
+PROBE throughput treiber lifo P6: wall 0.099 s
+PROBE throughput cb unbounded P6: wall 0.378 s
+PROBE throughput cb b4096 P6: wall 1.897 s
+PROBE throughput std mpsc P6: wall 1.117 s
+PROBE pingpong treiber: wall 0.063 s
+PROBE pingpong treiber 1:1: wall 0.044 s
+PROBE pingpong treiber b4096: wall 0.073 s
+PROBE pingpong treiber lifo: wall 0.091 s
+PROBE pingpong cb unbounded: wall 0.109 s
+PROBE pingpong cb b4096: wall 0.092 s
+PROBE pingpong std mpsc: wall 1.165 s

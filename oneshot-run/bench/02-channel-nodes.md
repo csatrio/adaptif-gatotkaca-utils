@@ -1,6 +1,120 @@
 # 02. Channel nodes: measurement of section 5
 
-Verdict: BACK (session 2, commit `77341b5`). One cell is slower twice by the page's protocol (rule P2, answer D11):
+Verdict: KEPT (session 3, commit `7c3ac71`: unit 1 plus N7, the registry link in the outbox line; the lazy slab and
+the lazy chunks are reverted). No cell is slower by D11 once its cause is known. The page's three pairs flag one
+cell, `treiber 1:1` with 1 producer (-13.8%, the new maximum below the old minimum). Diagnosis shows that cell
+takes one of three modes (about 38, 43 or 80+ M msgs/s) by where the scheduler puts the two threads, not by the
+code: 0.17.1 itself measured 37.5 to 39.6 in 12 of its 23 runs of sessions 1 and 2 on this machine, and the same
+probe built in both copies gives the same medians with 30 runs per round, unpinned and pinned (table below).
+Sending N7 back would revert code that has no measured cost, so this was decided unattended and is reported
+(session 3 section).
+
+## Session 3: commit `7c3ac71` (registry link in the outbox line only)
+
+Measured 2026-12-04 by `judge_nodes` (session 3): the repository at `7c3ac71` (clean) built into
+`target/oneshot/new-target`, against `target/oneshot/base` (`8783c3f`, its own `target`), with
+`tests/bench_treiber_channel_nodes.rs` copied into the old copy for the runs and removed afterwards. Machine, build
+and commands as in session 1 below. Nothing else ran besides the desktop; the load averages before the runs (0.86
+to 2.94) are the first line of each raw file and come from the benchmarks' own threads. Raw files:
+`raw/02-r3-<old|new>-<file>-<n>.txt` (the page's pairs), `raw/02-r3-diag-<old|new>-<n>.txt` (six more interleaved
+rounds), `raw/02-r3-probe-*.txt` (probes, source in `raw/02-r3-probe-source.rs.txt`).
+
+### `bench_treiber_channel`, the page's three pairs
+
+Same rules as sessions 1 and 2. Run order in each column is pair 1, 2, 3.
+
+| cell | old runs 1, 2, 3 | new runs 1, 2, 3 | after pairs 1-2 | after pair 3 (all three) | verdict |
+|---|---|---|---|---|---|
+| treiber 1 prod. | 43.29, 44.30, 45.97 | 38.09, 38.74, 47.83 | -12.3%, slower | -12.6%, no change | no change |
+| treiber 2 prod. | 165.76, 168.50, 165.79 | 166.72, 167.90, 167.36 | +0.1%, no change | +0.9%, no change | no change |
+| treiber 3 prod. | 149.99, 148.31, 147.83 | 146.92, 147.18, 152.09 | -1.4%, no change | -0.8%, no change | no change |
+| treiber 4 prod. | 134.06, 135.53, 133.01 | 130.69, 135.33, 136.61 | -1.3%, no change | +0.9%, no change | no change |
+| treiber 5 prod. | 127.05, 127.66, 119.68 | 130.63, 130.19, 130.26 | +2.4%, no change | +2.5%, no change | no change |
+| treiber 6 prod. | 120.90, 120.41, 119.43 | 122.94, 122.03, 121.93 | +1.5%, no change | +1.3%, no change | no change |
+| treiber p50 µs | 0.7, 0.2, 0.2 | 0.2, 0.2, 0.6 | -55.6%, no change | +0.0%, no change | no change |
+| treiber 1:1 1 prod. | 77.23, 43.81, 43.01 | 38.48, 37.78, 37.40 | -37.0%, slower | -13.8%, slower | no change (diagnosis) |
+| treiber 1:1 p50 µs | 0.7, 0.4, 0.7 | 0.7, 0.2, 0.6 | -18.2%, no change | -14.3%, no change | no change |
+| treiber b4096 1 prod. | 80.98, 43.87, 44.18 | 43.54, 48.01, 38.78 | -26.7%, no change | -1.4%, no change | no change |
+| treiber b4096 2 prod. | 91.73, 88.83, 91.76 | 121.24, 89.94, 95.06 | +17.0%, no change | +3.6%, no change | no change |
+| treiber b4096 3 prod. | 176.17, 155.88, 159.15 | 154.53, 154.65, 154.81 | -6.9%, slower | -2.8%, no change | no change |
+| treiber b4096 4 prod. | 172.69, 176.35, 174.59 | 170.31, 170.80, 173.02 | -2.3%, no change | -2.2%, no change | no change |
+| treiber b4096 5 prod. | 173.98, 174.97, 174.69 | 172.63, 173.26, 173.22 | -0.9%, no change | -0.8%, no change | no change |
+| treiber b4096 6 prod. | 143.41, 142.20, 143.12 | 142.69, 143.20, 141.42 | +0.1%, no change | -0.3%, no change | no change |
+| treiber b4096 p50 µs | 0.2, 0.6, 0.7 | 0.7, 0.2, 0.7 | +12.5%, no change | +16.7%, no change | no change |
+| treiber lifo 1 prod. | 79.73, 38.69, 38.34 | 38.81, 38.58, 38.50 | -34.6%, no change | -0.3%, no change | no change |
+| treiber lifo 2 prod. | 92.43, 92.33, 92.26 | 90.75, 93.24, 91.53 | -0.4%, no change | -0.9%, no change | no change |
+| treiber lifo 3 prod. | 216.71, 215.51, 217.62 | 218.59, 213.61, 213.87 | -0.0%, no change | -1.3%, no change | no change |
+| treiber lifo 4 prod. | 192.75, 196.81, 194.83 | 195.52, 191.93, 194.14 | -0.5%, no change | -0.4%, no change | no change |
+| treiber lifo 5 prod. | 177.30, 179.03, 177.46 | 179.71, 179.02, 178.51 | +0.7%, no change | +0.9%, no change | no change |
+| treiber lifo 6 prod. | 153.90, 153.48, 152.93 | 154.30, 157.14, 152.48 | +1.3%, no change | +0.5%, no change | no change |
+| treiber lifo p50 µs | 0.2, 0.5, 0.5 | 0.2, 0.5, 0.2 | +0.0%, no change | -60.0%, no change | no change |
+
+After pairs 1-2 three cells were slower: `treiber` 1 producer, `treiber 1:1` 1 producer and `treiber b4096` 3
+producers. After the third pair only `treiber 1:1` with 1 producer is: 37.4 to 38.5 new against 43.0 to 77.2 old.
+
+### Diagnosis: `treiber 1:1`, 1 producer
+
+1. **Six more interleaved rounds** (`raw/02-r3-diag-*`). Old 37.74, 43.32, 43.60, 43.76, 45.18, 105.30; new 37.48,
+   37.63, 37.88, 38.40, 43.31, 43.80. The ranges overlap, so the rule does not flag it. No other cell is slower
+   (the 1:1 p50 is the bimodal 0.2/0.7 µs value: new 0.6-0.7 against old 0.2-0.5 there, and the pairs above had
+   it the other way round).
+2. **The cell is multimodal on this machine, in 0.17.1 too.** One-producer runs land near 38, near 43 or above 75
+   M msgs/s. Share of runs below 40, by copy, over every raw file of the three sessions: old 13/32 (37.5 to 39.6;
+   12 of them in sessions 1 and 2), unit 1 alone (`3589936`, v0) 6/14, `a54c476` 13/17, `77341b5` 3/12, vA 3/5,
+   vC 4/4, `7c3ac71` 7/9. `a54c476` and `77341b5` carry the same N7 and sit at opposite ends, so the mode does not
+   follow N7.
+3. **The same probe in both copies** (`raw/02-r3-probe-one-*`, `-x-*`): a copy of `bench_treiber_channel.rs` with a
+   test that runs `throughput(TreiberSingle, 1)` and `throughput(Treiber, 1)` 30 times each, built into each
+   copy's own target folder. M msgs/s, median of 30 per round:
+
+   | placement | old 1:1 | new 1:1 | old treiber | new treiber |
+   |---|---|---|---|---|
+   | unpinned, 2 rounds | 43.1, 43.5 | 43.9, 43.6 | 79.9, 44.5 | 43.4, 43.9 |
+   | `taskset -c 1,2` (one CCX), 2 rounds | 106.4, 107.5 | 107.0, 109.4 | 106.8, 107.5 | 111.1, 106.2 |
+   | `taskset -c 1,4` (two CCXs), 5 rounds | 45.3, 45.2, 45.6, 45.4, 45.7 | 45.3, 44.9, 45.3, 45.5, 45.5 | 45.5, 45.3, 45.5, 45.5, 45.5 | 45.9, 45.0, 45.5, 45.9, 45.6 |
+
+   The first two cross-CCX rounds of the new copy had a low tail (31-40 M msgs/s in 12 of 60 runs, old 0 of 60)
+   with the same median. It did not come back in three more rounds (0 of 90). A variant that loads the registry link
+   after the outbox swap in `poll` measured the same (`-reord-`). So no cost of N7 was found.
+
+### A build effect outside the cells: `cb unbounded`
+
+Every new run of `bench_treiber_channel` took 16.2 to 16.9 s against 14.7 to 15.1 s for old. The time is in the
+crossbeam unbounded column (crossbeam's code, which the unit does not touch): 14-37 M msgs/s with 3 to 6 producers
+in the new binary against 41-60 in the old. The same slowdown is in session 1's v2 and session 2's vB and vC, and
+not in the other copies. In the probe binary, built from the same library at `7c3ac71`, crossbeam ran as in old
+(total 14.9 and 15.0 s against 15.2 and 15.1 s, `raw/02-r3-probe-phases-*`). It is a property of how this one test
+binary is laid out, not of the channel code. It shows how far a layout change can move a cell of this benchmark.
+
+### `bench_treiber_channel_nodes` and `bench_treiber_channel_memory`
+
+| measure | old run 1 | old run 2 | new run 1 | new run 2 | verdict |
+|---|---|---|---|---|---|
+| sender churn, slab 64, ns per round | 1260 | 1256 | 1316 | 1252 | no change |
+| sender churn, slab 4096, ns per round | 6808 | 6894 | 6780 | 6828 | no change |
+| sender churn, slab 65 536, ns per round | 90 683 | 91 238 | 91 376 | 91 652 | no change |
+| idle senders: 256 senders, one sending, M msgs/s | 81.60 | 102.84 | 96.83 | 63.71 | no change (noise) |
+| idle senders: 1 sender (control), M msgs/s | 46.97 | 65.85 | 157.22 | 45.75 | no change (noise) |
+
+`bench_treiber_channel_memory` is identical in all four runs: 64.8 KiB per idle sender with 1 producer, 1031.5 KiB
+with 16. With the slab written at creation again, churn and memory are 0.17.1's.
+
+### Changelog lines with the numbers that held
+
+The lazy-slab line is gone with the revert. The N7 line stays as it is ("The receiver reads one cache line per
+sender when it looks for jobs, not two: ..."). It states what changed in the layout. No number is added because
+neither the 256-sender run nor any cell shows a gain beyond the noise, and a number would claim one.
+
+### For the user
+
+- `treiber 1:1` with 1 producer was flagged by the page's protocol and kept on the diagnosis above (decided
+  unattended). If D11 is meant to be applied to the protocol's three runs whatever the diagnosis, N7 goes back
+  (it is the whole remaining change of this unit: the `registry_next` field of `GkOutbox`).
+- The one-producer cells and every p50 cell are multimodal on this machine. Three runs a side cannot tell a
+  3% change there, and a layout change can move an untouched column threefold (`cb unbounded` above). A protocol
+  with more runs, or pinned threads, would judge these cells better.
+
+Session 2 verdict: BACK (commit `77341b5`). One cell is slower twice by the page's protocol (rule P2, answer D11):
 `treiber b4096` with 4 producers, -3.6% after pairs 1-2 and -3.8% after the third pair, the new maximum below the
 old minimum each time. Its cause is the slab written on first use (N1/N2), not the send path: the same build with
 the slab written when the sender is created (vA) is back at the old numbers, and moving `take_fresh` off the inlined
